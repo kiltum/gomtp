@@ -10,6 +10,20 @@ import (
 	"github.com/kiltum/gomtp/internal/mtp"
 )
 
+// rootParent is the MTP pseudo-handle for a storage's root folder.
+// GetObjectHandles(0) returns all objects in the storage (not root children),
+// and devices such as ONYX BOOX reject object handle 0 as a parent for
+// SendObjectInfo, so root is translated to 0xFFFFFFFF on the wire while the
+// public API keeps using 0.
+const rootParent uint32 = 0xffffffff
+
+func canonicalParent(parent uint32) uint32 {
+	if parent == 0 || parent == rootParent {
+		return rootParent
+	}
+	return parent
+}
+
 // usbDriver adapts mtp.Session to the driver interface.
 type usbDriver struct {
 	sess *mtp.Session
@@ -76,7 +90,7 @@ func toObject(oi *mtp.ObjectInfo) Object {
 }
 
 func (d *usbDriver) List(ctx context.Context, storageID, parentHandle uint32) ([]Object, error) {
-	handles, err := d.sess.ObjectHandles(ctx, storageID, parentHandle)
+	handles, err := d.sess.ObjectHandles(ctx, storageID, canonicalParent(parentHandle))
 	if err != nil {
 		return nil, err
 	}
@@ -101,17 +115,18 @@ func validateName(name string) error {
 }
 
 func (d *usbDriver) Mkdir(ctx context.Context, storageID, parentHandle uint32, name string) (Object, error) {
+	parent := canonicalParent(parentHandle)
 	now := time.Now()
 	info := &mtp.ObjectInfo{
 		StorageID:        storageID,
 		ObjectFormat:     mtp.ObjectFormatAssociation,
-		ParentObject:     parentHandle,
+		ParentObject:     parent,
 		AssociationType:  mtp.AssociationTypeGenericFolder,
 		Filename:         name,
 		CaptureDate:      now,
 		ModificationDate: now,
 	}
-	handle, err := d.sess.SendObjectInfo(ctx, storageID, parentHandle, info)
+	handle, err := d.sess.SendObjectInfo(ctx, storageID, parent, info)
 	if err != nil {
 		return Object{}, err
 	}
@@ -131,17 +146,18 @@ func (d *usbDriver) Upload(ctx context.Context, storageID, parentHandle uint32, 
 	if size > int64(0xffffffff-12) {
 		return Object{}, fmt.Errorf("%w: file larger than 4 GiB", ErrUnsupported)
 	}
+	parent := canonicalParent(parentHandle)
 	now := time.Now()
 	info := &mtp.ObjectInfo{
 		StorageID:            storageID,
 		ObjectFormat:         mtp.ObjectFormatUndefined,
-		ParentObject:         parentHandle,
+		ParentObject:         parent,
 		ObjectCompressedSize: uint64(size),
 		Filename:             name,
 		CaptureDate:          now,
 		ModificationDate:     now,
 	}
-	handle, err := d.sess.SendObjectInfo(ctx, storageID, parentHandle, info)
+	handle, err := d.sess.SendObjectInfo(ctx, storageID, parent, info)
 	if err != nil {
 		return Object{}, err
 	}

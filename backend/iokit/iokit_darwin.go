@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -287,17 +288,27 @@ func matchingIterator(className string) (uint32, error) {
 	return iter, nil
 }
 
-func serviceToDevice(svc uint32) (Device, bool) {
+// isMTPInterface accepts the standard USB Still Image / MTP class 6/1/1 or
+// 6/1/2, and also vendor-specific interfaces (255/255/0) whose interface
+// string contains "MTP". ONYX BOOX e-readers use the latter, as do some
+// Android builds.
+func isMTPInterface(svc uint32) bool {
 	class, ok := getIntProperty(svc, "bInterfaceClass")
-	if !ok || class != usbInterfaceClassMTP {
-		return Device{}, false
+	if ok && class == usbInterfaceClassMTP {
+		sub, ok := getIntProperty(svc, "bInterfaceSubClass")
+		if ok && sub == usbInterfaceSubClass {
+			proto, ok := getIntProperty(svc, "bInterfaceProtocol")
+			if ok && (proto == usbInterfaceProtoPTP || proto == usbInterfaceProtoMTP) {
+				return true
+			}
+		}
 	}
-	sub, ok := getIntProperty(svc, "bInterfaceSubClass")
-	if !ok || sub != usbInterfaceSubClass {
-		return Device{}, false
-	}
-	proto, ok := getIntProperty(svc, "bInterfaceProtocol")
-	if !ok || (proto != usbInterfaceProtoPTP && proto != usbInterfaceProtoMTP) {
+	name := getStringProperty(svc, "kUSBString")
+	return strings.Contains(strings.ToUpper(name), "MTP")
+}
+
+func serviceToDevice(svc uint32) (Device, bool) {
+	if !isMTPInterface(svc) {
 		return Device{}, false
 	}
 	deviceEntry := svc
@@ -489,7 +500,10 @@ func openInterface(ctx context.Context, svc uint32) (mtp.Transport, error) {
 		t.iface = nil
 		return nil, err
 	}
-	// Start from a clean endpoint state, as libmtp does on open.
+	// A crashed previous host can leave response containers queued in the
+	// device's IN endpoint. Drain them before starting a new session, then
+	// reset both endpoints like libmtp does on open.
+	t.drainInput()
 	t.clearStall(t.inPipe)
 	t.clearStall(t.outPipe)
 	return t, nil
@@ -597,8 +611,13 @@ func transferTimeouts(ctx context.Context) (noData, completion uint32, err error
 }
 
 // ioWithAbort calls a synchronous IOKit pipe operation, aborting the pipe if
-// ctx is cancelled while the transfer is in flight.
+// ctx is cancelled while the transfer is in flight. The OS thread is pinned
+// for the call and the WaitGroup wait: without pinning, macOS's synchronous
+// IOKit USB pipe calls sporadically returned kIOReturnAborted when a
+// per-transfer watcher goroutine waited on the same goroutine's scheduling.
 func (t *transport) ioWithAbort(ctx context.Context, pipe uint8, fn func() uint32) uint32 {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if ctx.Done() == nil {
 		return fn()
 	}
@@ -617,6 +636,19 @@ func (t *transport) ioWithAbort(ctx context.Context, pipe uint8, fn func() uint3
 	close(done)
 	wg.Wait()
 	return kr
+}
+
+// drainInput discards any bytes already queued on the bulk IN pipe. It spends
+// at most drainTimeout waiting for data that may not exist.
+func (t *transport) drainInput() {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	buf := make([]byte, 4096)
+	for {
+		if _, err := t.Read(ctx, buf); err != nil {
+			return
+		}
+	}
 }
 
 func (t *transport) Read(ctx context.Context, p []byte) (int, error) {

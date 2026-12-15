@@ -12,10 +12,11 @@
 - [x] LICENSE (MIT), README, `.gitignore`
 - [x] Cross-compilation for darwin/linux/windows amd64+arm64
 
-## M1 — macOS IOKit backend (implemented, hardware acceptance pending)
+## M1 — macOS IOKit backend (done, hardware-tested)
 
 - [x] Device enumeration via IOKit (`IOUSBHostInterface` / `IOUSBInterface`,
-  class 6 / subclass 1 / protocol 1 or 2)
+  class 6 / subclass 1 / protocol 1 or 2, or vendor-specific interface with an
+  `"MTP"` interface string)
 - [x] Interface opening via `IOCreatePlugInInterfaceForService` and
   `QueryInterface` to `IOUSBInterfaceInterface650`
 - [x] Bulk IN/OUT endpoint discovery, synchronous `ReadPipeTO`/`WritePipeTO`
@@ -23,17 +24,34 @@
 - [x] Error mapping (busy/exclusive access, disconnected, timeout, permission)
 - [x] No CGO: `purego` dynamic framework calls; verified interface open path
   against a real USB interface on macOS
-- [ ] Real ONYX BOOX acceptance run (attach device, close other MTP clients):
-  - [ ] `gomtp devices` sees the device
-  - [ ] `gomtp storages` / `gomtp ls` show existing data
-  - [ ] `gomtp mkdir` creates a folder visible on the device
-  - [ ] `gomtp put` uploads an `.fb2` visible in the Boox library
-  - [ ] `gomtp get` downloads it and SHA-256 matches
-  - [ ] `gomtp rm` deletes it
-  - [ ] Cyrillic filename round-trip (upload/list/download)
-  - [ ] Multiple storages (internal + SD card)
-  - [ ] Large file (tens of MB) transfer
-  - [ ] `GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardwareSmoke -v .`
+- [x] Real ONYX BOOX acceptance run (SDM636-MTP, macOS arm64, 2026-12-15):
+  - [x] `gomtp devices` sees the device (vendor 18d1, product 4ee1)
+  - [x] `gomtp storages` / `gomtp ls` show existing data (Cyrillic storage name)
+  - [x] `gomtp mkdir` creates a folder at root and inside another folder
+  - [x] `gomtp put` uploads `.fb2` files (including 4 MiB binary)
+  - [x] `gomtp get` downloads them back; SHA-256 matches byte-for-byte
+  - [x] `gomtp rm` deletes files and empty folders; non-empty folder returns
+        `ErrDirNotEmpty`
+  - [x] Cyrillic filename round-trip (folder and file names)
+  - [ ] Multiple storages (internal + SD card): device had only internal storage
+  - [x] Large file: 4 MiB (multi-chunk streaming); tens of MB not yet tried
+  - [x] `GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardware -v .`
+        (smoke + full lifecycle, repeated runs)
+  - [x] Android phone (HONOR VER-N49, vendor 339b, product 107d, Android MTP):
+        devices/storages/ls/mkdir/put/get/rm, Cyrillic folder/file round-trip,
+        4 MiB SHA-256 match, `ErrDirNotEmpty`, CLI cycles; same vendor-specific
+        255/255/0 `"MTP"` interface quirk as the Boox (plus a Mass Storage
+        interface which is ignored)
+- [x] Device quirks found and handled:
+  - [x] MTP interface advertised as vendor-specific 255/255/0 with string "MTP"
+  - [x] Root parent on wire is `0xFFFFFFFF`; `GetObjectHandles(parent=0)`
+        returns all objects on Boox
+  - [x] Folder creation via `SendObjectInfo` only; `SendObjectInfo` response
+        returns `(storage, parent, handle)`
+  - [x] Stale device session (`SessionAlreadyOpen`) and stale IN-pipe replies
+        from a crashed host are auto-recovered on open
+  - [x] macOS sync IOKit pipe calls need OS-thread pinning with the
+        cancellation watcher to avoid spurious `kIOReturnAborted`
 
 ## M2 — Linux usbfs backend (planned)
 

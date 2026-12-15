@@ -552,3 +552,38 @@ func TestObjectInfoEncodeFormat(t *testing.T) {
 		t.Fatalf("decoded %+v", dec)
 	}
 }
+
+func TestOpenRecoversStaleSession(t *testing.T) {
+	f := &fakeTransport{}
+	f.queueResponse(0x201e, 0)     // OpenSession -> SessionAlreadyOpen
+	f.queueResponse(responseOK, 1) // CloseSession of stale session
+	f.queueResponse(responseOK, 2) // retried OpenSession
+	s := NewSession(f)
+	if err := s.Open(context.Background()); err != nil {
+		t.Fatalf("Open with stale session: %v", err)
+	}
+	var want []byte
+	want = append(want, commandContainer(OpOpenSession, 0, defaultSessionID)...)
+	want = append(want, commandContainer(OpCloseSession, 1)...)
+	want = append(want, commandContainer(OpOpenSession, 2, defaultSessionID)...)
+	if !bytes.Equal(f.written.Bytes(), want) {
+		t.Fatalf("written containers mismatch:\n got %x\nwant %x", f.written.Bytes(), want)
+	}
+}
+
+func TestCloseAfterBrokenStillAttemptsCloseSession(t *testing.T) {
+	f := &fakeTransport{}
+	s := newOpenedSession(t, f)
+	// Abort an upload mid-stream so the session is marked broken.
+	if err := s.SendObject(context.Background(), bytes.NewReader([]byte("x")), 10); err == nil {
+		t.Fatal("expected short-read error")
+	}
+	f.written.Reset()
+	f.queueResponse(responseOK, 2)
+	if err := s.Close(context.Background()); err != nil {
+		t.Fatalf("Close after broken: %v", err)
+	}
+	if !bytes.Equal(f.written.Bytes(), commandContainer(OpCloseSession, 2)) {
+		t.Fatalf("Close after broken wrote %x, want CloseSession tid 2", f.written.Bytes())
+	}
+}

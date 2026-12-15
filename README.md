@@ -12,7 +12,7 @@ backends provide device discovery and USB bulk I/O. No CGO is used.
 
 | Platform | Backend | State |
 |---|---|---|
-| macOS | IOKit + CoreFoundation via `purego` (no CGO) | Implemented and unit-tested; end-to-end acceptance on an ONYX BOOX pending hardware run |
+| macOS | IOKit + CoreFoundation via `purego` (no CGO) | Implemented; hardware-tested on ONYX BOOX (SDM636-MTP) and HONOR VER-N49 (Android), macOS arm64 |
 | Linux | usbfs ioctls (pure Go) | Planned (M2) |
 | Windows | WPD COM | Planned (M3) |
 
@@ -159,8 +159,15 @@ GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardwareSmoke -v .
   run time (only the system frameworks).
 - If another application (Finder, Image Capture, OpenMTP, etc.) has claimed the
   MTP interface, opening fails with `ErrDeviceBusy` explaining the conflict.
-- Hardware acceptance run on real ONYX BOOX is still to be recorded in
-  ROADMAP.md. Nothing in this README claims it has been tested on a Boox yet.
+- Both the ONYX BOOX and HONOR Android phone advertise their MTP interface as
+  vendor-specific class `255/255/0` with the interface string `"MTP"` instead
+  of standard class `6/1/1`; the backend accepts both.
+- MTP root is sent as parent handle `0xFFFFFFFF` on the wire (the public API
+  keeps `0` for root). On the Boox, `GetObjectHandles(parent=0)` returns *all*
+  objects in the storage, while `0xFFFFFFFF` returns root children, and
+  `SendObjectInfo` rejects parent `0`.
+- Hardware acceptance is recorded in ROADMAP.md (ONYX BOOX SDM636-MTP and
+  HONOR VER-N49 Android, single internal storage each, 2026-12-15).
 
 ## License
 

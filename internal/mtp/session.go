@@ -3,6 +3,7 @@ package mtp
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -68,19 +69,45 @@ func (s *Session) Open(ctx context.Context) error {
 	if s.open {
 		return fmt.Errorf("mtp: session is already open")
 	}
-	tid, err := s.begin(ctx, OpOpenSession, defaultSessionID)
-	if err != nil {
-		return err
+	err := s.openOnce(ctx)
+	var re *ResponseError
+	if err != nil && errors.As(err, &re) && re.Code == 0x201e {
+		// SessionAlreadyOpen: we already hold the USB interface exclusively,
+		// so this is a stale session from a crashed previous host. Close it
+		// and retry once.
+		if cerr := s.closeStale(ctx); cerr == nil {
+			err = s.openOnce(ctx)
+		}
 	}
-	if _, err := s.readResponse(ctx, OpOpenSession, tid); err != nil {
+	if err != nil {
 		return err
 	}
 	s.open = true
 	return nil
 }
 
-// Close performs CloseSession if the session is still usable. Network/USB
-// resources are owned by the caller via Transport.Close.
+func (s *Session) openOnce(ctx context.Context) error {
+	tid, err := s.begin(ctx, OpOpenSession, defaultSessionID)
+	if err != nil {
+		return err
+	}
+	_, err = s.readResponse(ctx, OpOpenSession, tid)
+	return err
+}
+
+func (s *Session) closeStale(ctx context.Context) error {
+	tid, err := s.begin(ctx, OpCloseSession)
+	if err != nil {
+		return err
+	}
+	_, err = s.readResponse(ctx, OpCloseSession, tid)
+	return err
+}
+
+// Close performs CloseSession. Network/USB resources are owned by the caller
+// via Transport.Close. After a transport error it still makes a best-effort
+// attempt to close the device-side session so the next Open is not rejected
+// with SessionAlreadyOpen.
 func (s *Session) Close(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -88,14 +115,20 @@ func (s *Session) Close(ctx context.Context) error {
 		return nil
 	}
 	s.open = false
-	if s.broken || s.t == nil {
+	if s.t == nil {
 		return nil
 	}
+	wasBroken := s.broken
+	s.broken = false
 	tid, err := s.begin(ctx, OpCloseSession)
 	if err != nil {
+		s.broken = wasBroken
 		return err
 	}
 	_, err = s.readResponse(ctx, OpCloseSession, tid)
+	if wasBroken && err != nil {
+		return nil
+	}
 	return err
 }
 
