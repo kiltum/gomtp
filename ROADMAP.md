@@ -72,13 +72,26 @@
 - [ ] Compile-checked; document "not hardware-tested" unless a Windows host is
   available
 
-## M4 — Hardening and polish (planned)
+## M4 — Hardening and polish (in progress)
 
 - [x] Path helpers, Unicode/Cyrillic filenames, context deadlines/cancellation,
-  atomic download path
+  atomic download path (creates missing parent dirs)
+- [x] Concurrency: Session and driver serialize operations; queued callers
+  respect context cancellation; broken sessions skip CloseSession mid-data-phase
+- [x] Error mapping: `ErrStorageFull`, `ErrAlreadyExists`, SessionNotOpen,
+  InvalidParameter, TransactionCancelled, InvalidObjectFormatCode;
+  NoThumbnailPresent no longer maps to `ErrNotFound`
+- [x] Mid-upload failure cleanup: partial object deleted; transport reopened and
+  cleanup retried when the data phase was interrupted; hardware-tested with a
+  failing reader
+- [x] Overwrite policy: default `ErrAlreadyExists`; `WithOverwrite()` replaces
+  an existing file (directories are not replaced); hardware-tested
+- [x] Root parent `0xFFFFFFFF` normalized to public `0` in List results
+- [x] CLI defaults to first storage when `--storage` is omitted; `put --overwrite`
+- [x] Release tag `v0.1.0`
 - [ ] GetPartialObject64 / 64-bit object sizes (>4 GiB)
 - [ ] Event pipe handling / unplug detection while idle
-- [ ] Overwrite policy and collision behavior (verify on Boox)
 - [ ] Modification time parsing/timezone edge cases
 - [ ] Progress callback (optional)
-- [ ] Example program, release tags (`v0.1.0`)
+- [ ] Example program (compile-checked `Example` / `cmd` example)
+- [ ] Hardware verification of multi-storage, files >4 MiB, device-UI visibility

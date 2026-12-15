@@ -66,7 +66,7 @@ func (m *memDriver) Mkdir(ctx context.Context, storageID, parent uint32, name st
 	return *o, nil
 }
 
-func (m *memDriver) Upload(ctx context.Context, storageID, parent uint32, name string, r io.Reader, size int64) (Object, error) {
+func (m *memDriver) Upload(ctx context.Context, storageID, parent uint32, name string, r io.Reader, size int64, overwrite bool) (Object, error) {
 	b, err := io.ReadAll(r)
 	if err != nil {
 		return Object{}, err
@@ -76,6 +76,25 @@ func (m *memDriver) Upload(ctx context.Context, storageID, parent uint32, name s
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	for _, h := range m.children[parent] {
+		o := m.objects[h]
+		if o.Name != name {
+			continue
+		}
+		if !overwrite || o.IsDir {
+			return Object{}, fmt.Errorf("%w: %q", ErrAlreadyExists, name)
+		}
+		delete(m.objects, h)
+		delete(m.data, h)
+		siblings := m.children[parent]
+		for i, sh := range siblings {
+			if sh == h {
+				m.children[parent] = append(siblings[:i], siblings[i+1:]...)
+				break
+			}
+		}
+		break
+	}
 	h := m.nextID
 	m.nextID++
 	o := &Object{Handle: h, Parent: parent, StorageID: storageID, Name: name, Size: size}
@@ -266,5 +285,72 @@ func TestInvalidNames(t *testing.T) {
 	}
 	if _, err := d.Upload(ctx, 1, 0, "f", bytes.NewReader(nil), -1); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("negative size err = %v", err)
+	}
+}
+
+func TestUploadAlreadyExistsAndOverwrite(t *testing.T) {
+	ctx := context.Background()
+	d := newTestDevice()
+	v1 := []byte("version one")
+	obj, err := d.Upload(ctx, 1, 0, "book.fb2", bytes.NewReader(v1), int64(len(v1)))
+	if err != nil {
+		t.Fatalf("first upload: %v", err)
+	}
+	if _, err := d.Upload(ctx, 1, 0, "book.fb2", bytes.NewReader(v1), int64(len(v1))); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("duplicate upload err = %v, want ErrAlreadyExists", err)
+	}
+	if _, err := d.Mkdir(ctx, 1, 0, "dir"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Upload(ctx, 1, 0, "dir", bytes.NewReader(v1), int64(len(v1)), WithOverwrite()); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("overwrite directory err = %v, want ErrAlreadyExists", err)
+	}
+	v2 := []byte("version two, longer")
+	updated, err := d.Upload(ctx, 1, 0, "book.fb2", bytes.NewReader(v2), int64(len(v2)), WithOverwrite())
+	if err != nil {
+		t.Fatalf("overwrite upload: %v", err)
+	}
+	if updated.Handle == obj.Handle {
+		t.Fatalf("overwrite reused handle %d; want a new object", updated.Handle)
+	}
+	var got bytes.Buffer
+	if _, err := d.Download(ctx, updated.Handle, &got); err != nil {
+		t.Fatalf("download overwritten: %v", err)
+	}
+	if !bytes.Equal(got.Bytes(), v2) {
+		t.Fatalf("overwritten content = %q, want %q", got.Bytes(), v2)
+	}
+	// UploadPath accepts the same option.
+	tmp := t.TempDir()
+	local := filepath.Join(tmp, "book.fb2")
+	if err := os.WriteFile(local, []byte("version three"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.UploadPath(ctx, 1, "book.fb2", local); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("UploadPath duplicate err = %v, want ErrAlreadyExists", err)
+	}
+	if _, err := d.UploadPath(ctx, 1, "book.fb2", local, WithOverwrite()); err != nil {
+		t.Fatalf("UploadPath overwrite: %v", err)
+	}
+}
+
+func TestDownloadPathCreatesParentDirs(t *testing.T) {
+	ctx := context.Background()
+	d := newTestDevice()
+	content := []byte("payload")
+	obj, err := d.Upload(ctx, 1, 0, "a.txt", bytes.NewReader(content), int64(len(content)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "nested", "dir", "a.txt")
+	if err := d.DownloadPath(ctx, obj.Handle, out); err != nil {
+		t.Fatalf("DownloadPath: %v", err)
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatalf("content = %q, want %q", got, content)
 	}
 }

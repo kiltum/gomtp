@@ -7,7 +7,10 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -369,17 +372,78 @@ func TestSendObjectZeroLength(t *testing.T) {
 	}
 }
 
-func TestSendObjectShortReaderMarksBroken(t *testing.T) {
+func TestSendObjectImmediateReaderErrorPadsAndStaysSynced(t *testing.T) {
 	f := &fakeTransport{}
 	s := newOpenedSession(t, f)
+	f.queueResponse(responseOK, 1)
 	err := s.SendObject(context.Background(), bytes.NewReader([]byte("short")), 100)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("err = %v, want unexpected EOF", err)
 	}
-	if _, err := s.StorageIDs(context.Background()); !errors.Is(err, ErrDisconnected) {
-		t.Fatalf("session should be broken, got %v", err)
+	// The declared data phase is completed with zeros so the device is back in
+	// command mode.
+	written := f.written.Bytes()
+	cmd := commandContainer(OpSendObject, 1)
+	if !bytes.HasPrefix(written, cmd) {
+		t.Fatalf("missing SendObject command")
+	}
+	body := written[len(cmd):]
+	hdr, err := decodeHeader(body)
+	if err != nil {
+		t.Fatalf("decode data header: %v", err)
+	}
+	if hdr.Length != uint32(containerHeaderSize+100) || len(body) != int(hdr.Length) {
+		t.Fatalf("padded data container length=%d wrote=%d, want %d", hdr.Length, len(body), containerHeaderSize+100)
+	}
+	for _, b := range body[containerHeaderSize:] {
+		if b != 0 {
+			t.Fatalf("padded payload contains non-zero byte %#x", b)
+		}
+	}
+	f.queueResponse(responseOK, 2)
+	if _, err := s.StorageIDs(context.Background()); err != nil {
+		t.Fatalf("session should remain usable: %v", err)
 	}
 }
+
+func TestSendObjectMidStreamReaderErrorPadsAndStaysSynced(t *testing.T) {
+	f := &fakeTransport{}
+	s := newOpenedSession(t, f)
+	const size = 100_000
+	// First chunk (65524 bytes) succeeds, then the reader returns an error.
+	r := io.MultiReader(bytes.NewReader(bytes.Repeat([]byte{'a'}, readChunkSize-12)), errReader{})
+	f.queueResponse(responseOK, 1)
+	err := s.SendObject(context.Background(), r, size)
+	if err == nil {
+		t.Fatal("expected reader error")
+	}
+	// The data container must have received all declared bytes (zero-padded).
+	written := f.written.Bytes()
+	cmd := commandContainer(OpSendObject, 1)
+	if !bytes.HasPrefix(written, cmd) {
+		t.Fatalf("missing SendObject command")
+	}
+	body := written[len(cmd):]
+	hdr, err := decodeHeader(body)
+	if err != nil {
+		t.Fatalf("decode data header: %v", err)
+	}
+	if hdr.Length != uint32(containerHeaderSize+size) {
+		t.Fatalf("data container length = %d, want %d", hdr.Length, containerHeaderSize+size)
+	}
+	if len(body) != int(hdr.Length) {
+		t.Fatalf("wrote %d body bytes, want %d", len(body), hdr.Length)
+	}
+	// Session is synchronized: a following command works with the next tid.
+	f.queueResponse(responseOK, 2)
+	if _, err := s.StorageIDs(context.Background()); err != nil {
+		t.Fatalf("session should remain usable after padded failure: %v", err)
+	}
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("local read failure") }
 
 func TestGetObjectStreaming(t *testing.T) {
 	f := &fakeTransport{maxChunk: 100}
@@ -571,19 +635,167 @@ func TestOpenRecoversStaleSession(t *testing.T) {
 	}
 }
 
-func TestCloseAfterBrokenStillAttemptsCloseSession(t *testing.T) {
+func TestCloseAfterBrokenSkipsCloseSession(t *testing.T) {
 	f := &fakeTransport{}
 	s := newOpenedSession(t, f)
-	// Abort an upload mid-stream so the session is marked broken.
-	if err := s.SendObject(context.Background(), bytes.NewReader([]byte("x")), 10); err == nil {
-		t.Fatal("expected short-read error")
+	// No queued response: StorageIDs fails on transport read => broken.
+	if _, err := s.StorageIDs(context.Background()); err == nil {
+		t.Fatal("expected transport error")
 	}
 	f.written.Reset()
-	f.queueResponse(responseOK, 2)
 	if err := s.Close(context.Background()); err != nil {
 		t.Fatalf("Close after broken: %v", err)
 	}
-	if !bytes.Equal(f.written.Bytes(), commandContainer(OpCloseSession, 2)) {
-		t.Fatalf("Close after broken wrote %x, want CloseSession tid 2", f.written.Bytes())
+	if f.written.Len() != 0 {
+		t.Fatalf("Close after broken wrote %x; must not send CloseSession to a desynced session", f.written.Bytes())
+	}
+}
+
+func TestClassifyResponse(t *testing.T) {
+	cases := []struct {
+		code uint16
+		want error
+	}{
+		{0x2003, ErrDisconnected}, // SessionNotOpen
+		{0x2005, ErrUnsupported},  // OperationNotSupported
+		{0x2006, ErrUnsupported},  // ParameterNotSupported
+		{0x200b, ErrUnsupported},  // InvalidObjectFormatCode
+		{0x2014, ErrUnsupported},  // SpecificationByFormatUnsupported
+		{0x2008, ErrNotFound},     // InvalidStorageID
+		{0x2009, ErrNotFound},     // InvalidObjectHandle
+		{0x2015, ErrNotFound},     // NoValidObjectInfo
+		{0x201a, ErrNotFound},     // InvalidParentObject
+		{0x2010, nil},             // NoThumbnailPresent: not NotFound
+		{0x200c, ErrStorageFull},  // StoreFull
+		{0x200d, ErrPermission},   // ObjectWriteProtected
+		{0x200e, ErrPermission},   // StoreReadOnly
+		{0x200f, ErrPermission},   // AccessDenied
+		{0x2019, ErrDeviceBusy},   // DeviceBusy
+		{0x201e, ErrDeviceBusy},   // SessionAlreadyOpen
+		{0x201d, ErrInvalidArgument},
+		{0x201f, ErrTimeout},
+		{0x2002, nil}, // GeneralError
+		{0x2001, nil}, // OK (not normally an error)
+	}
+	for _, tc := range cases {
+		err := &ResponseError{Op: OpGetObjectInfo, Code: tc.code}
+		if tc.want == nil {
+			if got := classifyResponse(tc.code); got != nil {
+				t.Errorf("classifyResponse(0x%04x) = %v, want nil", tc.code, got)
+			}
+			if errors.Unwrap(err) != nil {
+				t.Errorf("Unwrap(0x%04x) = %v, want nil", tc.code, errors.Unwrap(err))
+			}
+			if errors.Is(err, ErrNotFound) {
+				t.Errorf("0x%04x should not be ErrNotFound", tc.code)
+			}
+			continue
+		}
+		if !errors.Is(err, tc.want) {
+			t.Errorf("errors.Is(0x%04x, %v) = false, want true", tc.code, tc.want)
+		}
+	}
+}
+
+func TestSessionAcquireRespectsContext(t *testing.T) {
+	s := NewSession(&fakeTransport{})
+	s.sem <- struct{}{} // lock held
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.acquire(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("acquire with canceled context = %v, want context.Canceled", err)
+	}
+	<-s.sem
+}
+
+type serialDetectTransport struct {
+	mu        sync.Mutex
+	in        bytes.Buffer
+	active    int32
+	maxActive int32
+	writes    int32
+}
+
+func (s *serialDetectTransport) Read(ctx context.Context, p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.in.Len() == 0 {
+		return 0, errors.New("no scripted response")
+	}
+	n := len(p)
+	if n > s.in.Len() {
+		n = s.in.Len()
+	}
+	return s.in.Read(p[:n])
+}
+
+func (s *serialDetectTransport) Write(ctx context.Context, p []byte) error {
+	cur := atomic.AddInt32(&s.active, 1)
+	defer atomic.AddInt32(&s.active, -1)
+	for {
+		max := atomic.LoadInt32(&s.maxActive)
+		if cur <= max || atomic.CompareAndSwapInt32(&s.maxActive, max, cur) {
+			break
+		}
+	}
+	time.Sleep(2 * time.Millisecond)
+	s.mu.Lock()
+	s.writes++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *serialDetectTransport) Close() error { return nil }
+
+func (s *serialDetectTransport) queueStorageIDs(tid uint32) {
+	payload := make([]byte, 8)
+	binary.LittleEndian.PutUint32(payload, 1)
+	binary.LittleEndian.PutUint32(payload[4:], 0x10001)
+	dh, _ := dataHeader(OpGetStorageIDs, tid, uint32(len(payload)))
+	rh := encodeHeader(containerHeader{Length: 12, Type: containerResponse, Code: responseOK, TransactionID: tid})
+	s.mu.Lock()
+	s.in.Write(dh[:])
+	s.in.Write(payload)
+	s.in.Write(rh[:])
+	s.mu.Unlock()
+}
+
+func TestSessionSerializesConcurrentOperations(t *testing.T) {
+	tr := &serialDetectTransport{}
+	resp0 := encodeHeader(containerHeader{Length: 12, Type: containerResponse, Code: responseOK, TransactionID: 0})
+	tr.in.Write(resp0[:])
+	const n = 8
+	for i := uint32(1); i <= n; i++ {
+		tr.queueStorageIDs(i)
+	}
+	s := NewSession(tr)
+	if err := s.Open(context.Background()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ids, err := s.StorageIDs(context.Background())
+			if err == nil && (len(ids) != 1 || ids[0] != 0x10001) {
+				err = errors.New("unexpected StorageIDs result")
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent StorageIDs: %v", err)
+		}
+	}
+	if max := atomic.LoadInt32(&tr.maxActive); max != 1 {
+		t.Fatalf("max concurrent transport writes = %d, want 1", max)
+	}
+	if w := atomic.LoadInt32(&tr.writes); w != n+1 {
+		t.Fatalf("writes = %d, want %d", w, n+1)
 	}
 }

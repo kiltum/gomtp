@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/kiltum/gomtp/backend/iokit"
+	"github.com/kiltum/gomtp/internal/mtp"
 )
 
 func platformEnumerate(ctx context.Context) ([]DeviceInfo, error) {
@@ -33,7 +34,10 @@ func platformOpen(ctx context.Context, info DeviceInfo) (driver, error) {
 	if err != nil {
 		return nil, err
 	}
-	drv, err := newUSBDriver(ctx, t)
+	reopen := func(c context.Context) (mtp.Transport, error) {
+		return iokit.Open(c, info.ID)
+	}
+	drv, err := newUSBDriver(ctx, t, reopen)
 	if err != nil {
 		return nil, fmt.Errorf("open MTP session: %w", err)
 	}

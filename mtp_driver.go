@@ -1,10 +1,13 @@
 package gomtp
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kiltum/gomtp/internal/mtp"
@@ -24,26 +27,44 @@ func canonicalParent(parent uint32) uint32 {
 	return parent
 }
 
-// usbDriver adapts mtp.Session to the driver interface.
-type usbDriver struct {
-	sess *mtp.Session
-	t    mtp.Transport
+func publicParent(parent uint32) uint32 {
+	if parent == rootParent {
+		return 0
+	}
+	return parent
 }
 
-func newUSBDriver(ctx context.Context, t mtp.Transport) (*usbDriver, error) {
+// usbDriver adapts mtp.Session to the driver interface. Its mutex makes
+// multi-command sequences (overwrite check + upload, list, delete) atomic.
+type usbDriver struct {
+	mu     sync.Mutex
+	sess   *mtp.Session
+	t      mtp.Transport
+	reopen func(ctx context.Context) (mtp.Transport, error)
+}
+
+func newUSBDriver(ctx context.Context, t mtp.Transport, reopen func(context.Context) (mtp.Transport, error)) (*usbDriver, error) {
 	sess := mtp.NewSession(t)
 	if err := sess.Open(ctx); err != nil {
 		_ = t.Close()
 		return nil, err
 	}
-	return &usbDriver{sess: sess, t: t}, nil
+	return &usbDriver{sess: sess, t: t, reopen: reopen}, nil
 }
 
 func (d *usbDriver) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err1 := d.sess.Close(ctx)
-	err2 := d.t.Close()
+	var err1 error
+	if d.sess != nil {
+		err1 = d.sess.Close(ctx)
+	}
+	var err2 error
+	if d.t != nil {
+		err2 = d.t.Close()
+	}
 	if err1 != nil {
 		return err1
 	}
@@ -51,6 +72,8 @@ func (d *usbDriver) Close() error {
 }
 
 func (d *usbDriver) Storages(ctx context.Context) ([]Storage, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	ids, err := d.sess.StorageIDs(ctx)
 	if err != nil {
 		return nil, err
@@ -80,7 +103,7 @@ func (d *usbDriver) Storages(ctx context.Context) ([]Storage, error) {
 
 func toObject(oi *mtp.ObjectInfo) Object {
 	return Object{
-		Parent:    oi.ParentObject,
+		Parent:    publicParent(oi.ParentObject),
 		StorageID: oi.StorageID,
 		Name:      oi.Filename,
 		IsDir:     oi.IsDir(),
@@ -90,6 +113,8 @@ func toObject(oi *mtp.ObjectInfo) Object {
 }
 
 func (d *usbDriver) List(ctx context.Context, storageID, parentHandle uint32) ([]Object, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	handles, err := d.sess.ObjectHandles(ctx, storageID, canonicalParent(parentHandle))
 	if err != nil {
 		return nil, err
@@ -98,6 +123,10 @@ func (d *usbDriver) List(ctx context.Context, storageID, parentHandle uint32) ([
 	for _, h := range handles {
 		oi, err := d.sess.ObjectInfo(ctx, h)
 		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				// Object disappeared between listing and lookup.
+				continue
+			}
 			return nil, fmt.Errorf("object 0x%x: %w", h, err)
 		}
 		obj := toObject(oi)
@@ -105,6 +134,28 @@ func (d *usbDriver) List(ctx context.Context, storageID, parentHandle uint32) ([
 		out = append(out, obj)
 	}
 	return out, nil
+}
+
+func (d *usbDriver) findChild(ctx context.Context, storageID, parentHandle uint32, name string) (*Object, error) {
+	handles, err := d.sess.ObjectHandles(ctx, storageID, canonicalParent(parentHandle))
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range handles {
+		oi, err := d.sess.ObjectInfo(ctx, h)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return nil, fmt.Errorf("object 0x%x: %w", h, err)
+		}
+		if oi.Filename == name {
+			obj := toObject(oi)
+			obj.Handle = h
+			return &obj, nil
+		}
+	}
+	return nil, nil
 }
 
 func validateName(name string) error {
@@ -115,6 +166,8 @@ func validateName(name string) error {
 }
 
 func (d *usbDriver) Mkdir(ctx context.Context, storageID, parentHandle uint32, name string) (Object, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	parent := canonicalParent(parentHandle)
 	now := time.Now()
 	info := &mtp.ObjectInfo{
@@ -132,7 +185,7 @@ func (d *usbDriver) Mkdir(ctx context.Context, storageID, parentHandle uint32, n
 	}
 	return Object{
 		Handle:    handle,
-		Parent:    parentHandle,
+		Parent:    publicParent(parentHandle),
 		StorageID: storageID,
 		Name:      name,
 		IsDir:     true,
@@ -140,11 +193,42 @@ func (d *usbDriver) Mkdir(ctx context.Context, storageID, parentHandle uint32, n
 	}, nil
 }
 
-func (d *usbDriver) Upload(ctx context.Context, storageID, parentHandle uint32, name string, r io.Reader, size int64) (Object, error) {
+func (d *usbDriver) Upload(ctx context.Context, storageID, parentHandle uint32, name string, r io.Reader, size int64, overwrite bool) (Object, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	// MTP SendObjectInfo needs the size up front and the container length is
 	// 32-bit; 4 GiB+ uploads need the 64-bit extension (not implemented yet).
 	if size > int64(0xffffffff-12) {
 		return Object{}, fmt.Errorf("%w: file larger than 4 GiB", ErrUnsupported)
+	}
+	// Pre-read the first chunk before creating (or replacing) anything, so an
+	// immediate reader error leaves the device untouched and does not delete an
+	// existing file chosen for overwrite.
+	if size > 0 {
+		firstWant := int64(64 << 10)
+		if firstWant > size {
+			firstWant = size
+		}
+		prefetch := make([]byte, firstWant)
+		if _, err := io.ReadFull(r, prefetch); err != nil {
+			return Object{}, fmt.Errorf("mtp: reading upload data: %w", err)
+		}
+		r = io.MultiReader(bytes.NewReader(prefetch), r)
+	}
+	existing, err := d.findChild(ctx, storageID, parentHandle, name)
+	if err != nil {
+		return Object{}, err
+	}
+	if existing != nil {
+		if !overwrite {
+			return Object{}, fmt.Errorf("%w: %q already exists", ErrAlreadyExists, name)
+		}
+		if existing.IsDir {
+			return Object{}, fmt.Errorf("%w: %q is an existing directory", ErrAlreadyExists, name)
+		}
+		if err := d.sess.DeleteObject(ctx, existing.Handle); err != nil {
+			return Object{}, fmt.Errorf("overwrite %q: delete existing: %w", name, err)
+		}
 	}
 	parent := canonicalParent(parentHandle)
 	now := time.Now()
@@ -162,11 +246,12 @@ func (d *usbDriver) Upload(ctx context.Context, storageID, parentHandle uint32, 
 		return Object{}, err
 	}
 	if err := d.sess.SendObject(ctx, r, size); err != nil {
+		d.cleanupFailedUpload(handle)
 		return Object{}, err
 	}
 	return Object{
 		Handle:    handle,
-		Parent:    parentHandle,
+		Parent:    publicParent(parentHandle),
 		StorageID: storageID,
 		Name:      name,
 		Size:      size,
@@ -174,7 +259,48 @@ func (d *usbDriver) Upload(ctx context.Context, storageID, parentHandle uint32, 
 	}, nil
 }
 
+// cleanupFailedUpload removes the object created by SendObjectInfo when the
+// data phase failed (reader error, transport error, or device rejection).
+// If the session is desynchronized mid-data-phase, it drops the transport and
+// reopens the device before deleting, so the device stays usable.
+func (d *usbDriver) cleanupFailedUpload(handle uint32) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !d.sess.Broken() {
+		err := d.sess.DeleteObject(ctx, handle)
+		if err == nil || errors.Is(err, ErrNotFound) {
+			return
+		}
+		if !errors.Is(err, ErrDisconnected) && !errors.Is(err, ErrTimeout) && !errors.Is(err, mtp.ErrMalformed) {
+			return
+		}
+	}
+	if d.t != nil {
+		_ = d.t.Close()
+	}
+	if d.reopen == nil {
+		return
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel2()
+	t2, err := d.reopen(ctx2)
+	if err != nil {
+		return
+	}
+	sess2 := mtp.NewSession(t2)
+	if err := sess2.Open(ctx2); err != nil {
+		_ = t2.Close()
+		return
+	}
+	// Best effort: the reserved object may not exist on every device.
+	_ = sess2.DeleteObject(ctx2, handle)
+	d.sess = sess2
+	d.t = t2
+}
+
 func (d *usbDriver) Download(ctx context.Context, objectHandle uint32, w io.Writer) (int64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if w == nil {
 		return 0, fmt.Errorf("%w: nil writer", ErrInvalidArgument)
 	}
@@ -182,6 +308,8 @@ func (d *usbDriver) Download(ctx context.Context, objectHandle uint32, w io.Writ
 }
 
 func (d *usbDriver) Delete(ctx context.Context, objectHandle uint32) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	oi, err := d.sess.ObjectInfo(ctx, objectHandle)
 	if err != nil {
 		return err

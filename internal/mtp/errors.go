@@ -17,6 +17,8 @@ var (
 	ErrDirNotEmpty     = errors.New("directory not empty")
 	ErrInvalidArgument = errors.New("invalid argument")
 	ErrMalformed       = errors.New("malformed response")
+	ErrStorageFull     = errors.New("storage full")
+	ErrAlreadyExists   = errors.New("already exists")
 )
 
 // Transport moves raw MTP containers over a bulk pipe pair.
@@ -45,7 +47,7 @@ func (e *ResponseError) Unwrap() error { return classifyResponse(e.Code) }
 
 func classifyResponse(code uint16) error {
 	switch code {
-	case 0x2008, 0x2009, 0x2010, 0x2015, 0x201a:
+	case 0x2008, 0x2009, 0x2015, 0x201a:
 		// InvalidStorageID, InvalidObjectHandle, NoValidObjectInfo,
 		// InvalidParentObject.
 		return ErrNotFound
@@ -55,10 +57,22 @@ func classifyResponse(code uint16) error {
 	case 0x2019, 0x201e:
 		// DeviceBusy, SessionAlreadyOpen.
 		return ErrDeviceBusy
-	case 0x2005, 0x2006, 0x2014:
+	case 0x2005, 0x2006, 0x200b, 0x2014:
 		// OperationNotSupported, ParameterNotSupported,
-		// SpecificationByFormatUnsupported.
+		// InvalidObjectFormatCode, SpecificationByFormatUnsupported.
 		return ErrUnsupported
+	case 0x200c:
+		// StoreFull.
+		return ErrStorageFull
+	case 0x2003:
+		// SessionNotOpen.
+		return ErrDisconnected
+	case 0x201d:
+		// InvalidParameter.
+		return ErrInvalidArgument
+	case 0x201f:
+		// TransactionCancelled.
+		return ErrTimeout
 	default:
 		return nil
 	}

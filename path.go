@@ -98,8 +98,10 @@ func (d *Device) EnsureDir(ctx context.Context, storageID uint32, remotePath str
 }
 
 // UploadPath uploads localPath to remotePath on the device, creating missing
-// parent directories.
-func (d *Device) UploadPath(ctx context.Context, storageID uint32, remotePath, localPath string) (Object, error) {
+// parent directories. Upload options (such as WithOverwrite) apply to the
+// final file upload. Like other path helpers, it is not atomic with respect to
+// concurrent modifications of the same folders.
+func (d *Device) UploadPath(ctx context.Context, storageID uint32, remotePath, localPath string, opts ...UploadOption) (Object, error) {
 	parts, err := splitRemotePath(remotePath)
 	if err != nil {
 		return Object{}, err
@@ -124,13 +126,16 @@ func (d *Device) UploadPath(ctx context.Context, storageID uint32, remotePath, l
 	if !st.Mode().IsRegular() {
 		return Object{}, fmt.Errorf("%w: %q is not a regular file", ErrInvalidArgument, localPath)
 	}
-	return d.Upload(ctx, storageID, parent.Handle, parts[len(parts)-1], f, st.Size())
+	return d.Upload(ctx, storageID, parent.Handle, parts[len(parts)-1], f, st.Size(), opts...)
 }
 
 // DownloadPath downloads objectHandle to localPath atomically (via a temporary
-// file in the same directory).
+// file in the same directory), creating missing parent directories.
 func (d *Device) DownloadPath(ctx context.Context, objectHandle uint32, localPath string) error {
 	dir := filepath.Dir(localPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(dir, ".gomtp-*")
 	if err != nil {
 		return err
@@ -138,6 +143,10 @@ func (d *Device) DownloadPath(ctx context.Context, objectHandle uint32, localPat
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	if _, err := d.Download(ctx, objectHandle, tmp); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
 		tmp.Close()
 		return err
 	}

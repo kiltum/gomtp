@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sync"
+	"time"
 )
 
 const (
@@ -22,9 +22,11 @@ type Response struct {
 }
 
 // Session implements the pure-Go MTP/PTP state machine over a Transport.
-// A Session is safe for sequential use; its methods serialize internally.
+// Public operations are serialized: concurrent callers queue (respecting
+// their context) instead of interleaving MTP transactions. Use one Session
+// per Transport.
 type Session struct {
-	mu     sync.Mutex
+	sem    chan struct{}
 	t      Transport
 	tid    uint32
 	open   bool
@@ -36,8 +38,21 @@ type Session struct {
 }
 
 func NewSession(t Transport) *Session {
-	return &Session{t: t}
+	return &Session{t: t, sem: make(chan struct{}, 1)}
 }
+
+// acquire takes the session's operation lock or returns early if ctx is done.
+func (s *Session) acquire(ctx context.Context) (func(), error) {
+	select {
+	case s.sem <- struct{}{}:
+		return func() { <-s.sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Broken reports whether the session needs to be closed and reopened.
+func (s *Session) Broken() bool { return s.broken }
 
 func (s *Session) checkUsable() error {
 	if s.t == nil {
@@ -61,15 +76,18 @@ func (s *Session) checkOpen() error {
 
 // Open performs OpenSession.
 func (s *Session) Open(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := s.checkUsable(); err != nil {
 		return err
 	}
 	if s.open {
 		return fmt.Errorf("mtp: session is already open")
 	}
-	err := s.openOnce(ctx)
+	err = s.openOnce(ctx)
 	var re *ResponseError
 	if err != nil && errors.As(err, &re) && re.Code == 0x201e {
 		// SessionAlreadyOpen: we already hold the USB interface exclusively,
@@ -105,30 +123,28 @@ func (s *Session) closeStale(ctx context.Context) error {
 }
 
 // Close performs CloseSession. Network/USB resources are owned by the caller
-// via Transport.Close. After a transport error it still makes a best-effort
-// attempt to close the device-side session so the next Open is not rejected
-// with SessionAlreadyOpen.
+// via Transport.Close. If the session is broken (for example, mid-upload or
+// desynchronized), Close does not send CloseSession: the device may still be
+// in a data phase and would misinterpret the command bytes. The next Open
+// recovers stale state after the backend drains/resets the endpoints.
 func (s *Session) Close(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if !s.open {
 		return nil
 	}
 	s.open = false
-	if s.t == nil {
+	if s.t == nil || s.broken {
 		return nil
 	}
-	wasBroken := s.broken
-	s.broken = false
 	tid, err := s.begin(ctx, OpCloseSession)
 	if err != nil {
-		s.broken = wasBroken
 		return err
 	}
 	_, err = s.readResponse(ctx, OpCloseSession, tid)
-	if wasBroken && err != nil {
-		return nil
-	}
 	return err
 }
 
@@ -321,6 +337,11 @@ func (s *Session) getData(ctx context.Context, op uint16, params ...uint32) ([]b
 }
 
 func (s *Session) DeviceInfo(ctx context.Context) (*DeviceInfo, error) {
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	data, _, err := s.getData(ctx, OpGetDeviceInfo)
 	if err != nil {
 		return nil, err
@@ -329,6 +350,11 @@ func (s *Session) DeviceInfo(ctx context.Context) (*DeviceInfo, error) {
 }
 
 func (s *Session) StorageIDs(ctx context.Context) ([]uint32, error) {
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	data, _, err := s.getData(ctx, OpGetStorageIDs)
 	if err != nil {
 		return nil, err
@@ -337,6 +363,11 @@ func (s *Session) StorageIDs(ctx context.Context) ([]uint32, error) {
 }
 
 func (s *Session) StorageInfo(ctx context.Context, storageID uint32) (*StorageInfo, error) {
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	data, _, err := s.getData(ctx, OpGetStorageInfo, storageID)
 	if err != nil {
 		return nil, err
@@ -345,6 +376,11 @@ func (s *Session) StorageInfo(ctx context.Context, storageID uint32) (*StorageIn
 }
 
 func (s *Session) ObjectHandles(ctx context.Context, storageID, parent uint32) ([]uint32, error) {
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	data, _, err := s.getData(ctx, OpGetObjectHandles, storageID, 0, parent)
 	if err != nil {
 		return nil, err
@@ -353,6 +389,11 @@ func (s *Session) ObjectHandles(ctx context.Context, storageID, parent uint32) (
 }
 
 func (s *Session) ObjectInfo(ctx context.Context, handle uint32) (*ObjectInfo, error) {
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	data, _, err := s.getData(ctx, OpGetObjectInfo, handle)
 	if err != nil {
 		return nil, err
@@ -362,6 +403,11 @@ func (s *Session) ObjectInfo(ctx context.Context, handle uint32) (*ObjectInfo, e
 
 // GetObject downloads an object's data to w.
 func (s *Session) GetObject(ctx context.Context, handle uint32, w io.Writer) (int64, error) {
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	if err := s.checkOpen(); err != nil {
 		return 0, err
 	}
@@ -414,6 +460,11 @@ func (s *Session) GetObject(ctx context.Context, handle uint32, w io.Writer) (in
 // device. For folders (ObjectFormatAssociation) this completes creation; no
 // SendObject follows.
 func (s *Session) SendObjectInfo(ctx context.Context, storageID, parent uint32, info *ObjectInfo) (uint32, error) {
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	if err := s.checkOpen(); err != nil {
 		return 0, err
 	}
@@ -446,7 +497,17 @@ func (s *Session) SendObjectInfo(ctx context.Context, storageID, parent uint32, 
 }
 
 // SendObject streams exactly size bytes from r as the data phase of SendObject.
+//
+// If the reader fails (or the context is canceled) after the data phase has
+// started, the remaining declared bytes are padded with zeros so the device
+// finishes the transaction and returns to command mode. The caller (driver)
+// then deletes the partial object.
 func (s *Session) SendObject(ctx context.Context, r io.Reader, size int64) error {
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
@@ -461,44 +522,80 @@ func (s *Session) SendObject(ctx context.Context, r io.Reader, size int64) error
 	if err != nil {
 		return err
 	}
-	remaining := uint32(size)
-	if remaining == 0 {
+	if size == 0 {
 		if err := s.writeAll(ctx, hdr[:]); err != nil {
 			return err
 		}
-	} else {
-		buf := make([]byte, readChunkSize)
-		first := true
-		for remaining > 0 {
-			if err := ctx.Err(); err != nil {
-				s.broken = true
-				return err
-			}
-			off := 0
-			if first {
-				copy(buf, hdr[:])
-				off = containerHeaderSize
-				first = false
-			}
-			want := len(buf) - off
-			if uint32(want) > remaining {
-				want = int(remaining)
-			}
-			if _, err := io.ReadFull(r, buf[off:off+want]); err != nil {
-				s.broken = true
-				return fmt.Errorf("mtp: reading upload data: %w", err)
-			}
-			if err := s.writeAll(ctx, buf[:off+want]); err != nil {
-				return err
-			}
-			remaining -= uint32(want)
+		_, err = s.readResponse(ctx, OpSendObject, tid)
+		return err
+	}
+
+	buf := make([]byte, readChunkSize)
+	remaining := uint64(size)
+	first := true
+	headerSent := false
+	var streamErr error
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			streamErr = err
+			break
 		}
+		off := 0
+		if first {
+			copy(buf, hdr[:])
+			off = containerHeaderSize
+			first = false
+		}
+		want := len(buf) - off
+		if uint64(want) > remaining {
+			want = int(remaining)
+		}
+		n, err := io.ReadFull(r, buf[off:off+want])
+		if err != nil {
+			streamErr = fmt.Errorf("mtp: reading upload data: %w", err)
+			break
+		}
+		if err := s.writeAll(ctx, buf[:off+n]); err != nil {
+			return err
+		}
+		headerSent = true
+		remaining -= uint64(n)
+	}
+	if streamErr != nil {
+		// Complete the declared data phase with zeros using a context that
+		// cannot be canceled by the caller, otherwise the device remains stuck
+		// waiting for payload bytes and later commands are misparsed.
+		padCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if !headerSent {
+			if err := s.writeAll(padCtx, hdr[:]); err != nil {
+				return streamErr
+			}
+		}
+		zeros := make([]byte, readChunkSize)
+		for remaining > 0 {
+			chunk := len(zeros)
+			if uint64(chunk) > remaining {
+				chunk = int(remaining)
+			}
+			if err := s.writeAll(padCtx, zeros[:chunk]); err != nil {
+				return streamErr
+			}
+			remaining -= uint64(chunk)
+		}
+		_, _ = s.readResponse(padCtx, OpSendObject, tid)
+		return streamErr
 	}
 	_, err = s.readResponse(ctx, OpSendObject, tid)
 	return err
 }
 
 func (s *Session) DeleteObject(ctx context.Context, handle uint32) error {
-	_, err := s.command(ctx, OpDeleteObject, handle, 0)
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	_, err = s.command(ctx, OpDeleteObject, handle, 0)
 	return err
 }

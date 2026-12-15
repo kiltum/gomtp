@@ -23,7 +23,23 @@ var (
 	ErrDisconnected    = mtp.ErrDisconnected
 	ErrDirNotEmpty     = mtp.ErrDirNotEmpty
 	ErrInvalidArgument = mtp.ErrInvalidArgument
+	ErrStorageFull     = mtp.ErrStorageFull
+	ErrAlreadyExists   = mtp.ErrAlreadyExists
 )
+
+type uploadOptions struct {
+	overwrite bool
+}
+
+// UploadOption configures Upload/UploadPath. Use WithOverwrite.
+type UploadOption func(*uploadOptions)
+
+// WithOverwrite makes Upload replace an existing file with the same name
+// instead of failing with ErrAlreadyExists. The old file is deleted before the
+// new one is sent, so a failed upload leaves the name missing.
+func WithOverwrite() UploadOption {
+	return func(o *uploadOptions) { o.overwrite = true }
+}
 
 // DeviceInfo identifies a connected MTP device.
 type DeviceInfo struct {
@@ -61,12 +77,15 @@ type driver interface {
 	Storages(ctx context.Context) ([]Storage, error)
 	List(ctx context.Context, storageID, parentHandle uint32) ([]Object, error)
 	Mkdir(ctx context.Context, storageID, parentHandle uint32, name string) (Object, error)
-	Upload(ctx context.Context, storageID, parentHandle uint32, name string, r io.Reader, size int64) (Object, error)
+	Upload(ctx context.Context, storageID, parentHandle uint32, name string, r io.Reader, size int64, overwrite bool) (Object, error)
 	Download(ctx context.Context, objectHandle uint32, w io.Writer) (int64, error)
 	Delete(ctx context.Context, objectHandle uint32) error
 }
 
-// Device is an open MTP device.
+// Device is an open MTP device. Operations on one Device are serialized:
+// concurrent callers queue, so a long upload or download blocks other calls
+// on the same device until it finishes or its context is canceled. Different
+// devices can be used in parallel. Close waits for an in-flight operation.
 type Device struct {
 	info DeviceInfo
 
@@ -162,7 +181,10 @@ func (d *Device) Mkdir(ctx context.Context, storageID, parentHandle uint32, name
 
 // Upload sends r (exactly size bytes) as a new file named name under
 // parentHandle. The size must be known up front; MTP requires it.
-func (d *Device) Upload(ctx context.Context, storageID, parentHandle uint32, name string, r io.Reader, size int64) (Object, error) {
+//
+// If a file with the same name already exists, Upload returns ErrAlreadyExists
+// unless WithOverwrite is passed. An existing directory is never replaced.
+func (d *Device) Upload(ctx context.Context, storageID, parentHandle uint32, name string, r io.Reader, size int64, opts ...UploadOption) (Object, error) {
 	if err := validateName(name); err != nil {
 		return Object{}, err
 	}
@@ -172,11 +194,17 @@ func (d *Device) Upload(ctx context.Context, storageID, parentHandle uint32, nam
 	if size < 0 {
 		return Object{}, fmt.Errorf("%w: negative size %d", ErrInvalidArgument, size)
 	}
+	var cfg uploadOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	drv, err := d.getDriver()
 	if err != nil {
 		return Object{}, err
 	}
-	out, err := drv.Upload(ctx, storageID, parentHandle, name, r, size)
+	out, err := drv.Upload(ctx, storageID, parentHandle, name, r, size, cfg.overwrite)
 	if err != nil {
 		return Object{}, fmt.Errorf("gomtp: upload %q: %w", name, err)
 	}

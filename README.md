@@ -98,27 +98,43 @@ func (d *Device) Close() error
 func (d *Device) Storages(ctx context.Context) ([]Storage, error)
 func (d *Device) List(ctx context.Context, storageID, parentHandle uint32) ([]Object, error)
 func (d *Device) Mkdir(ctx context.Context, storageID, parentHandle uint32, name string) (Object, error)
-func (d *Device) Upload(ctx context.Context, storageID, parentHandle uint32, name string, r io.Reader, size int64) (Object, error)
+func (d *Device) Upload(ctx context.Context, storageID, parentHandle uint32, name string, r io.Reader, size int64, opts ...UploadOption) (Object, error)
 func (d *Device) Download(ctx context.Context, objectHandle uint32, w io.Writer) (int64, error)
 func (d *Device) Delete(ctx context.Context, objectHandle uint32) error
 
 func (d *Device) ResolvePath(ctx context.Context, storageID uint32, path string) (Object, error)
 func (d *Device) EnsureDir(ctx context.Context, storageID uint32, path string) (Object, error)
-func (d *Device) UploadPath(ctx context.Context, storageID uint32, remotePath, localPath string) (Object, error)
+func (d *Device) UploadPath(ctx context.Context, storageID uint32, remotePath, localPath string, opts ...UploadOption) (Object, error)
 func (d *Device) DownloadPath(ctx context.Context, objectHandle uint32, localPath string) error
 ```
 
 Errors are sentinel values usable with `errors.Is`:
 `ErrNotFound`, `ErrTimeout`, `ErrPermission`, `ErrDeviceBusy`, `ErrUnsupported`,
-`ErrDisconnected`, `ErrDirNotEmpty`, `ErrInvalidArgument`.
+`ErrDisconnected`, `ErrDirNotEmpty`, `ErrInvalidArgument`, `ErrStorageFull`,
+`ErrAlreadyExists`.
 
 Notes:
 - `Upload` requires the size up front (MTP `SendObjectInfo` needs it). Unknown
   sizes and files over 4 GiB are not supported yet (`ErrUnsupported`).
+- Uploading a name that already exists returns `ErrAlreadyExists`. Pass
+  `gomtp.WithOverwrite()` (also accepted by `UploadPath`) to replace an
+  existing file; the old file is deleted before the new one is sent, so a
+  failed upload leaves the name missing. Existing directories are never
+  replaced.
 - `Delete` refuses to delete a non-empty directory (`ErrDirNotEmpty`).
-- `DownloadPath` writes through a temporary file and renames on success.
+- `DownloadPath` creates missing parent directories, writes through a temporary
+  file and renames on success.
+- A `Device` is safe for concurrent use: its operations are serialized, so a
+  long upload/download blocks other calls on the same device until it finishes
+  or its context is canceled. Different devices can be used in parallel.
+  `Close` waits for an in-flight operation. Path helpers (`EnsureDir`,
+  `UploadPath`, etc.) are multiple operations and can race with concurrent
+  modifications of the same folders.
+- If an upload fails mid-transfer, the partial object is cleaned up and the
+  session is recovered (reopened if the USB data phase was interrupted).
 - Only one MTP session per device is allowed by the protocol. Close other MTP
   clients (Finder/OpenMTP/`gvfs-mtp`) before opening the device.
+- Requires Go 1.25+ (via `purego v0.11.3`).
 
 ## CLI
 
@@ -127,11 +143,13 @@ go install github.com/kiltum/gomtp/cmd/gomtp@latest
 
 gomtp devices
 gomtp storages [--device 0]
-gomtp ls --storage 0 --parent 0
-gomtp mkdir --storage 0 --parent 0 --name Books
-gomtp put --storage 0 --parent <BooksHandle> ./book.fb2
+gomtp ls --parent 0                       # uses the first storage
+gomtp mkdir --parent 0 --name Books
+gomtp put --parent <BooksHandle> ./book.fb2
+gomtp put --parent <BooksHandle> --overwrite ./book.fb2
 gomtp get --handle <objectHandle> ./out.fb2
 gomtp rm --handle <objectHandle>
+# --storage <ID> (from 'gomtp storages') selects a specific storage.
 ```
 
 The CLI prints hints for busy devices, permission errors, timeouts and
@@ -168,6 +186,9 @@ GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardwareSmoke -v .
   `SendObjectInfo` rejects parent `0`.
 - Hardware acceptance is recorded in ROADMAP.md (ONYX BOOX SDM636-MTP and
   HONOR VER-N49 Android, single internal storage each, 2026-12-15).
+- Not yet verified on hardware: multi-storage devices (SD card), files larger
+  than 4 MiB, device-UI visibility of uploaded files, and Windows WPD (no
+  Windows hardware available; backend is still planned).
 
 ## License
 

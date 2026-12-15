@@ -21,9 +21,9 @@ func usage() {
 commands:
   devices
   storages [--device N]
-  ls       [--device N] --storage S --parent H
-  mkdir    [--device N] --storage S --parent H --name NAME
-  put      [--device N] --storage S --parent H [--name NAME] FILE
+  ls       [--device N] [--storage S] --parent H
+  mkdir    [--device N] [--storage S] --parent H --name NAME
+  put      [--device N] [--storage S] --parent H [--name NAME] [--overwrite] FILE
   get      [--device N] --handle H OUTFILE
   rm       [--device N] --handle H
 `)
@@ -56,8 +56,38 @@ func hint(err error) string {
 		return "hint: object or storage not found. Check handles with 'gomtp storages' and 'gomtp ls'."
 	case errors.Is(err, gomtp.ErrUnsupported):
 		return "hint: operation not supported by this device or backend."
+	case errors.Is(err, gomtp.ErrStorageFull):
+		return "hint: the device storage is full."
+	case errors.Is(err, gomtp.ErrAlreadyExists):
+		return "hint: an object with that name already exists (use --overwrite or gomtp.WithOverwrite() to replace a file)."
 	}
 	return ""
+}
+
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+// resolveStorage returns the explicit --storage ID, or the device's first
+// storage when the flag was omitted (or given as 0).
+func resolveStorage(ctx context.Context, d *gomtp.Device, id uint32, set bool) (uint32, error) {
+	if set && id != 0 {
+		return id, nil
+	}
+	storages, err := d.Storages(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if len(storages) == 0 {
+		return 0, errors.New("device reports no storages")
+	}
+	return storages[0].ID, nil
 }
 
 func deviceFlag(fs *flag.FlagSet) *int {
@@ -122,7 +152,7 @@ func run(ctx context.Context, args []string) error {
 	case "ls":
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		deviceIdx := deviceFlag(fs)
-		storage := fs.Uint("storage", 0, "storage ID")
+		storage := fs.Uint("storage", 0, "storage ID (default: first storage)")
 		parent := fs.Uint("parent", 0, "parent object handle (0 = root)")
 		_ = fs.Parse(args)
 		d, err := openDevice(ctx, *deviceIdx)
@@ -130,7 +160,11 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		defer d.Close()
-		objs, err := d.List(ctx, uint32(*storage), uint32(*parent))
+		storageID, err := resolveStorage(ctx, d, uint32(*storage), flagWasSet(fs, "storage"))
+		if err != nil {
+			return err
+		}
+		objs, err := d.List(ctx, storageID, uint32(*parent))
 		if err != nil {
 			return err
 		}
@@ -146,7 +180,7 @@ func run(ctx context.Context, args []string) error {
 	case "mkdir":
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		deviceIdx := deviceFlag(fs)
-		storage := fs.Uint("storage", 0, "storage ID")
+		storage := fs.Uint("storage", 0, "storage ID (default: first storage)")
 		parent := fs.Uint("parent", 0, "parent object handle (0 = root)")
 		name := fs.String("name", "", "directory name")
 		_ = fs.Parse(args)
@@ -158,7 +192,11 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		defer d.Close()
-		obj, err := d.Mkdir(ctx, uint32(*storage), uint32(*parent), *name)
+		storageID, err := resolveStorage(ctx, d, uint32(*storage), flagWasSet(fs, "storage"))
+		if err != nil {
+			return err
+		}
+		obj, err := d.Mkdir(ctx, storageID, uint32(*parent), *name)
 		if err != nil {
 			return err
 		}
@@ -168,9 +206,10 @@ func run(ctx context.Context, args []string) error {
 	case "put":
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		deviceIdx := deviceFlag(fs)
-		storage := fs.Uint("storage", 0, "storage ID")
+		storage := fs.Uint("storage", 0, "storage ID (default: first storage)")
 		parent := fs.Uint("parent", 0, "parent object handle (0 = root)")
 		name := fs.String("name", "", "remote file name (default: local base name)")
+		overwrite := fs.Bool("overwrite", false, "replace an existing file with the same name")
 		_ = fs.Parse(args)
 		if fs.NArg() != 1 {
 			return errors.New("put: exactly one local file argument is required")
@@ -194,7 +233,15 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		defer d.Close()
-		obj, err := d.Upload(ctx, uint32(*storage), uint32(*parent), remoteName, f, st.Size())
+		storageID, err := resolveStorage(ctx, d, uint32(*storage), flagWasSet(fs, "storage"))
+		if err != nil {
+			return err
+		}
+		var opts []gomtp.UploadOption
+		if *overwrite {
+			opts = append(opts, gomtp.WithOverwrite())
+		}
+		obj, err := d.Upload(ctx, storageID, uint32(*parent), remoteName, f, st.Size(), opts...)
 		if err != nil {
 			return err
 		}
