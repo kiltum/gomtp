@@ -70,15 +70,26 @@
   overwrite, failed-upload cleanup, 4 MiB SHA-256 match, busy/permission hints
 - [x] `GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardware -v .` passes on hardware
 
-## M3 — Windows WPD backend (planned)
+## M3 — Windows WPD backend (done, hardware-tested)
 
-- [ ] `PortableDeviceManager` enumeration via COM (`go-ole` or hand-written
-  vtable calls via `syscall`/`unsafe`)
-- [ ] `IPortableDevice` / `IPortableDeviceContent` / resources / `IStream` for
-  listing, mkdir, upload, download, delete
-- [ ] Implement `driver` directly at the WPD object level (not bulk transport)
-- [ ] Compile-checked; document "not hardware-tested" unless a Windows host is
-  available
+- [x] `PortableDeviceManager` enumeration via hand-written COM vtable calls
+  (`syscall`/`unsafe`, no CGO, no go-ole); registry fallback when `WPDBusEnum`
+  missed existing devices
+- [x] `IPortableDevice` / `IPortableDeviceContent` / `IPortableDeviceProperties`
+  / `IPortableDeviceResources` / `IStream` for listing, mkdir, upload,
+  download, delete; COM calls on one locked OS thread (MTA)
+- [x] Implement `driver` directly at the WPD object level (not bulk transport);
+  stable `uint32` handles mapped from WPD `o<hex>`/`s<hex>` IDs for CLI use
+  across processes, synthetic handles for opaque IDs
+- [x] Folder creation via `CreateObjectWithPropertiesOnly`; uploads via
+  `CreateObjectWithPropertiesAndData` + `IStream::Write/Commit` with lookup of
+  the created object ID; failed-upload cleanup with `Revert`/delete
+- [x] HRESULT → typed sentinel mapping and unit tests (`backend/wpd`)
+- [x] Hardware acceptance on Windows 11 Pro x64 + ONYX BOOX SDM636-MTP
+  (2026-12-15): devices, storages, ls, mkdir, put/get/rm, Cyrillic names,
+  overwrite, failed-upload cleanup, 4 MiB SHA-256 match, CLI cycles
+- [x] `GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardware -v .` passes on
+  Windows hardware
 
 ## M4 — Hardening and polish (in progress)
 
@@ -104,3 +115,4 @@
 - [ ] Example program (compile-checked `Example` / `cmd` example)
 - [ ] Hardware verification of multi-storage, files >4 MiB, device-UI visibility
 - [x] Release tag `v0.2.0` (Linux backend)
+- [x] Release tag `v0.3.0` (Windows WPD backend)

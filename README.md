@@ -16,7 +16,7 @@ backends provide device discovery and USB bulk I/O. No CGO is used.
 |---|---|---|
 | macOS | IOKit + CoreFoundation via `purego` (no CGO) | Implemented; hardware-tested on ONYX BOOX (SDM636-MTP) and HONOR VER-N49 (Android), macOS arm64 |
 | Linux | sysfs + usbfs ioctls, async URBs (pure Go, no CGO) | Implemented; hardware-tested on ONYX BOOX (SDM636-MTP), Arch Linux x86_64 |
-| Windows | WPD COM | Planned (M3) |
+| Windows | Windows Portable Devices (WPD) COM via pure-Go syscall vtables (no CGO) | Implemented; hardware-tested on ONYX BOOX (SDM636-MTP), Windows 11 Pro |
 
 See [ROADMAP.md](ROADMAP.md) for details.
 
@@ -189,8 +189,34 @@ GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardwareSmoke -v .
 - Hardware acceptance is recorded in ROADMAP.md (ONYX BOOX SDM636-MTP and
   HONOR VER-N49 Android, single internal storage each, 2026-12-15).
 - Not yet verified on hardware: multi-storage devices (SD card), files larger
-  than 4 MiB, device-UI visibility of uploaded files, and Windows WPD (no
-  Windows hardware available; backend is still planned).
+  than 4 MiB, and device-UI visibility of uploaded files.
+
+### Windows notes
+
+- The Windows backend implements the public driver directly on top of Windows
+  Portable Devices (WPD) COM interfaces, using pure-Go `syscall` vtable calls
+  (`PortableDeviceManager`, `IPortableDevice`, `IPortableDeviceContent`,
+  `IPortableDeviceProperties`, `IPortableDeviceResources`, `IStream`). No CGO,
+  no go-ole, and no external tools are required. All COM calls run on one
+  locked OS thread in MTA.
+- WPD exposes MTP object IDs rather than numeric handles; on tested Android
+  MTP devices these are `o<hex>` / `s<hex>`. The backend maps those to the
+  public `uint32` handles/storage IDs (with synthetic handles for opaque IDs),
+  so handles from `ls`/`mkdir`/`put` remain usable across CLI invocations.
+- Enumeration uses `IPortableDeviceManager::GetDevices` and falls back to the
+  `HKLM\SOFTWARE\Microsoft\Windows Portable Devices\Devices` registry key if
+  the Portable Device Enumerator service (`WPDBusEnum`) did not enumerate a
+  device that was attached before the service started. Keep `WPDBusEnum`
+  enabled (`Set-Service WPDBusEnum -StartupType Automatic; Start-Service
+  WPDBusEnum`).
+- Folder creation uses `CreateObjectWithPropertiesOnly` (folder content type /
+  association format); uploads use `CreateObjectWithPropertiesAndData` +
+  `IStream::Write/Commit` and resolve the created object ID by listing the
+  parent; downloads use `IPortableDeviceResources::GetStream` + `IStream::Read`.
+- Hardware acceptance on Windows 11 Pro x64 with ONYX BOOX is recorded in
+  ROADMAP.md (2026-12-15): devices, storages, ls, mkdir, put/get/rm, Cyrillic
+  names, overwrite, failed-upload cleanup, 4 MiB SHA-256 match, and
+  `GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardware -v .`.
 
 ### Linux notes
 
