@@ -3,6 +3,16 @@
 // Package usbfs implements MTP USB device discovery and bulk transport on
 // Linux using sysfs enumeration and usbfs ioctls from the standard library.
 // No CGO and no external libraries are required.
+//
+// This is a low-level implementation package; applications should import
+// github.com/kiltum/gomtp instead. Enumerate scans /sys/bus/usb/devices for
+// interfaces matching the standard still-image/MTP class (6/1/1-2) or an
+// interface name containing "MTP" (vendor-specific 255/255/0 devices such as
+// ONYX BOOX). Open claims /dev/bus/usb/BBB/DDD, drains stale replies and
+// returns a transport using asynchronous bulk URBs with context cancellation
+// via USBDEVFS_DISCARDURB. Permission errors map to ErrPermission (install a
+// udev rule, see contrib/99-gomtp.rules); interfaces claimed by gvfs-mtp or
+// another MTP client map to ErrDeviceBusy.
 package usbfs
 
 import (
@@ -98,11 +108,16 @@ var (
 	_ [unsafe.Sizeof(usbdevfsURB{}) - 56]byte
 )
 
-// Device describes an MTP-capable USB interface found via sysfs.
+// Device describes an MTP-capable USB interface found via sysfs. It is
+// converted to gomtp.DeviceInfo by the root package.
 type Device struct {
-	ID           string
-	VendorID     uint16
-	ProductID    uint16
+	// ID is an opaque sysfs device path identifier ("usbfs:<sysname>") used
+	// with Open.
+	ID string
+	// VendorID/ProductID are the USB vendor and product IDs.
+	VendorID  uint16
+	ProductID uint16
+	// Manufacturer/Product/Serial are read from sysfs (may be empty).
 	Manufacturer string
 	Product      string
 	Serial       string
@@ -159,8 +174,10 @@ func findMTPInterface(deviceDir string) (string, bool) {
 	return "", false
 }
 
-// Enumerate scans sysfs for USB interfaces matching the MTP/PTP class or an
-// interface string containing "MTP".
+// Enumerate scans /sys/bus/usb/devices for USB interfaces matching the MTP/PTP
+// class (6/1/1-2) or an interface string containing "MTP". It returns an empty
+// slice with nil error if none are attached and checks context cancellation
+// between devices.
 func Enumerate(ctx context.Context) ([]Device, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -287,8 +304,14 @@ func readEndpoints(ifaceDir string) (inEp, outEp uint8, err error) {
 	return inEp, outEp, nil
 }
 
-// Open claims the MTP interface of the device with the given ID and returns a
-// Transport over its bulk endpoints.
+// Open claims the MTP interface of the device with the given ID (from
+// Enumerate), discovers its bulk IN/OUT endpoints, drains stale IN replies from
+// a crashed host, resets endpoint halts, and returns a transport with
+// context-aware asynchronous bulk URBs. Errors wrap the gomtp sentinels:
+// EACCES/EPERM -> ErrPermission (udev rule hint), EBUSY -> ErrDeviceBusy
+// (gvfs-mtp/libmtp conflict hint), missing/unplugged devices ->
+// ErrDisconnected, timeouts -> ErrTimeout. The returned transport must be
+// closed by the caller.
 func Open(ctx context.Context, id string) (mtp.Transport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

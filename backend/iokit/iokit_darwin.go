@@ -3,6 +3,14 @@
 // Package iokit implements MTP USB device discovery and bulk transport on
 // macOS using purego bindings to the IOKit and CoreFoundation frameworks. No
 // CGO and no external libraries are required.
+//
+// This is a low-level implementation package; applications should import
+// github.com/kiltum/gomtp instead. Enumerate returns MTP-capable USB interfaces
+// (standard class 6/1/1-2 or vendor-specific interfaces whose interface string
+// contains "MTP") and Open returns a container transport implementing the
+// internal MTP Transport interface. Errors are wrapped with the sentinels from
+// the root gomtp package (ErrDeviceBusy for exclusive-access conflicts,
+// ErrPermission, ErrDisconnected, ErrTimeout, ErrUnsupported).
 package iokit
 
 import (
@@ -71,11 +79,16 @@ const (
 	slotClearPipeStall    = 4 + 41
 )
 
-// Device describes an MTP-capable USB interface found via IOKit.
+// Device describes an MTP-capable USB interface found via IOKit. It is
+// converted to gomtp.DeviceInfo by the root package.
 type Device struct {
-	ID           string
-	VendorID     uint16
-	ProductID    uint16
+	// ID is an opaque IOKit location identifier ("iokit:<locationID>") used
+	// with Open.
+	ID string
+	// VendorID/ProductID are the USB vendor and product IDs.
+	VendorID  uint16
+	ProductID uint16
+	// Manufacturer/Product/Serial are USB descriptor strings (may be empty).
 	Manufacturer string
 	Product      string
 	Serial       string
@@ -338,7 +351,11 @@ func serviceToDevice(svc uint32) (Device, bool) {
 	}, true
 }
 
-// Enumerate scans IOKit for USB interfaces matching the MTP/PTP class.
+// Enumerate scans IOKit for USB interfaces matching the MTP/PTP class
+// (class 6, subclass 1, protocol 1 or 2) or having an interface string that
+// contains "MTP" (the vendor-specific 255/255/0 layout used by ONYX BOOX and
+// some Android phones). It returns an empty slice with nil error if none are
+// attached and honors context cancellation between services.
 func Enumerate(ctx context.Context) ([]Device, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -374,7 +391,12 @@ func Enumerate(ctx context.Context) ([]Device, error) {
 	return out, nil
 }
 
-// Open opens the MTP interface of the device with the given ID.
+// Open opens the MTP interface of the device with the given ID (from
+// Enumerate), claims it, discovers bulk IN/OUT endpoints, drains stale replies
+// from a crashed host, and returns a transport whose Read/Write perform
+// synchronous IOKit bulk transfers with context cancellation via AbortPipe.
+// Exclusive-access conflicts return ErrDeviceBusy; missing devices return
+// ErrDisconnected. The returned transport must be closed by the caller.
 func Open(ctx context.Context, id string) (mtp.Transport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

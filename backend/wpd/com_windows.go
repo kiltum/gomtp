@@ -1,7 +1,5 @@
 //go:build windows
 
-// Package wpd implements Windows Portable Devices (WPD) access using pure-Go
-// COM vtable calls via syscall. No CGO and no external libraries are required.
 package wpd
 
 import (
@@ -90,6 +88,14 @@ var (
 )
 
 const wpdDeviceInterfaceGUID = "{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+
+var wpdDeviceInterfaceGUIDVal = guid{0x6ac27878, 0xa6fa, 0x4155, [8]byte{0xba, 0x85, 0xf9, 0x8f, 0x49, 0x1d, 0x4f, 0x33}}
+
+var (
+	cfgmgr32               = syscall.NewLazyDLL("cfgmgr32.dll")
+	procCMGetInterfaceSize = cfgmgr32.NewProc("CM_Get_Device_Interface_List_SizeW")
+	procCMGetInterfaceList = cfgmgr32.NewProc("CM_Get_Device_Interface_ListW")
+)
 
 // WPD property keys.
 var (

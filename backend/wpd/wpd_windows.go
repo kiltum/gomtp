@@ -1,5 +1,19 @@
 //go:build windows
 
+// Package wpd implements Windows Portable Devices (WPD) access using pure-Go
+// COM vtable calls via syscall. No CGO, go-ole, or external libraries are
+// required.
+//
+// This is a low-level implementation package; applications should import
+// github.com/kiltum/gomtp instead. Enumerate lists connected WPD devices using
+// IPortableDeviceManager and PnP Configuration Manager present-interface
+// enumeration, ignoring stale registry entries for disconnected devices. Open
+// creates an IPortableDevice on a dedicated locked COM worker thread (MTA) and
+// exposes object-level operations using WPD object ID strings ("o<hex>" /
+// "s<hex>" on MTP devices). The root gomtp package adds numeric handle mapping,
+// overwrite policy, and error wrapping. All methods are safe for concurrent use
+// through the shared COM worker; contexts are checked between chunks and map
+// HRESULT failures to the shared sentinel errors where possible.
 package wpd
 
 import (
@@ -20,7 +34,10 @@ import (
 
 // DeviceInfo describes a WPD (MTP) device.
 type DeviceInfo struct {
-	ID           string
+	// ID is the WPD device interface path passed to Open.
+	ID string
+	// VendorID/ProductID and Serial are parsed from the device/PnP path when
+	// available; Manufacturer/Product come from WPD manager or registry data.
 	VendorID     uint16
 	ProductID    uint16
 	Manufacturer string
@@ -30,24 +47,34 @@ type DeviceInfo struct {
 
 // Storage is a WPD storage functional object.
 type Storage struct {
-	ObjectID    string
+	// ObjectID is the WPD object ID of the storage (e.g. "s10001").
+	ObjectID string
+	// Name and Description are the WPD object name and storage description.
 	Name        string
 	Description string
-	MaxBytes    uint64
-	FreeBytes   uint64
+	// MaxBytes/FreeBytes are capacity and free space in bytes (0 if unknown).
+	MaxBytes  uint64
+	FreeBytes uint64
 }
 
 // Object is a WPD object (file or folder).
 type Object struct {
+	// ObjectID is the WPD object ID string used by all Device methods.
 	ObjectID string
-	Name     string
-	IsDir    bool
+	// Name is WPD_OBJECT_ORIGINAL_FILE_NAME when present (preserves file
+	// extensions on Android), falling back to WPD_OBJECT_NAME.
+	Name string
+	// IsDir is true when WPD_OBJECT_CONTENT_TYPE is the folder content type.
+	IsDir bool
+	// Size is WPD_OBJECT_SIZE in bytes; Modified is WPD_OBJECT_DATE_MODIFIED
+	// when reported by the device (zero otherwise).
 	Size     int64
 	Modified time.Time
 }
 
 // Device is an opened WPD device. All COM calls run on the shared COM worker
-// thread.
+// thread; methods are internally serialized and safe for concurrent use.
+// Close releases the COM interfaces and calls IPortableDevice::Close.
 type Device struct {
 	id      string
 	dev     uintptr
@@ -114,10 +141,12 @@ func getObjectValues(props uintptr, objectID string) (uintptr, error) {
 
 func objectFromValues(vals uintptr, objectID string) Object {
 	obj := Object{ObjectID: objectID}
-	if name, err := valuesGetString(vals, &keyObjectName); err == nil && name != "" {
-		obj.Name = name
-	} else if orig, err := valuesGetString(vals, &keyObjectOriginalName); err == nil {
+	// WPD_OBJECT_NAME is the display name; on Android it can omit the file
+	// extension, so prefer WPD_OBJECT_ORIGINAL_FILE_NAME when present.
+	if orig, err := valuesGetString(vals, &keyObjectOriginalName); err == nil && orig != "" {
 		obj.Name = orig
+	} else if name, err := valuesGetString(vals, &keyObjectName); err == nil {
+		obj.Name = name
 	}
 	if ct, err := valuesGetGUID(vals, &keyObjectContentType); err == nil && ct.equal(wpdContentTypeFolder) {
 		obj.IsDir = true
@@ -140,7 +169,11 @@ func queryObject(props uintptr, objectID string) (Object, error) {
 	return objectFromValues(vals, objectID), nil
 }
 
-// Open opens the WPD device with the given ID (typically from Enumerate).
+// Open creates an IPortableDevice (CLSID_PortableDeviceFTM) with a client-info
+// IPortableDeviceValues, calls IPortableDevice::Open with the device interface
+// path, and caches the content/properties/capabilities interfaces. It returns
+// typed sentinel errors for common HRESULTs and ErrDisconnected/ErrUnsupported
+// style errors as appropriate.
 func Open(ctx context.Context, id string) (*Device, error) {
 	res, err := runCOM(ctx, func() (any, error) {
 		client, err := createInstance(&clsidPortableDeviceValues, &iidPortableDeviceValues)
@@ -210,6 +243,8 @@ func Open(ctx context.Context, id string) (*Device, error) {
 	return res.(*Device), nil
 }
 
+// Close releases the WPD content/properties/capabilities interfaces, calls
+// IPortableDevice::Close, and releases the device. It is idempotent.
 func (d *Device) Close() error {
 	_, err := runCOM(context.Background(), func() (any, error) {
 		if d.closed {
@@ -243,6 +278,9 @@ func (d *Device) Close() error {
 	return err
 }
 
+// Storages enumerates the device's storage functional objects
+// (WPD_FUNCTIONAL_CATEGORY_STORAGE) and reads their name, description, capacity
+// and free space properties.
 func (d *Device) Storages(ctx context.Context) ([]Storage, error) {
 	res, err := runCOM(ctx, func() (any, error) {
 		if d.closed {
@@ -286,6 +324,9 @@ func (d *Device) Storages(ctx context.Context) ([]Storage, error) {
 	return res.([]Storage), nil
 }
 
+// listObjectsLocked enumerates children of parentObjectID using
+// IPortableDeviceContent::EnumObjects and reads each child's properties. The
+// caller must hold the COM worker thread.
 func (d *Device) listObjectsLocked(ctx context.Context, parentObjectID string) ([]Object, error) {
 	parentPtr, err := utf16Ptr(parentObjectID)
 	if err != nil {
@@ -336,6 +377,9 @@ func (d *Device) listObjectsLocked(ctx context.Context, parentObjectID string) (
 	return out, nil
 }
 
+// List returns the direct children of parentObjectID (a storage object ID or
+// an object ID returned by List/Mkdir/Upload). Context cancellation is checked
+// between children. Properties come from IPortableDeviceProperties::GetValues.
 func (d *Device) List(ctx context.Context, parentObjectID string) ([]Object, error) {
 	res, err := runCOM(ctx, func() (any, error) {
 		if d.closed {
@@ -349,6 +393,7 @@ func (d *Device) List(ctx context.Context, parentObjectID string) ([]Object, err
 	return res.([]Object), nil
 }
 
+// ObjectInfo reads the properties for one WPD object ID.
 func (d *Device) ObjectInfo(ctx context.Context, objectID string) (Object, error) {
 	res, err := runCOM(ctx, func() (any, error) {
 		if d.closed {
@@ -362,6 +407,9 @@ func (d *Device) ObjectInfo(ctx context.Context, objectID string) (Object, error
 	return res.(Object), nil
 }
 
+// Mkdir creates a folder object under parentObjectID via
+// CreateObjectWithPropertiesOnly (folder content type and association format)
+// and returns its assigned WPD object ID.
 func (d *Device) Mkdir(ctx context.Context, parentObjectID, name string) (Object, error) {
 	res, err := runCOM(ctx, func() (any, error) {
 		if d.closed {
@@ -427,6 +475,8 @@ func (d *Device) deleteObjectLocked(objectID string) error {
 	return hresultErr("IPortableDeviceContent::Delete", hr)
 }
 
+// Delete removes one WPD object using IPortableDeviceContent::Delete with a
+// single-element PropVariantCollection.
 func (d *Device) Delete(ctx context.Context, objectID string) error {
 	_, err := runCOM(ctx, func() (any, error) {
 		if d.closed {
@@ -437,8 +487,12 @@ func (d *Device) Delete(ctx context.Context, objectID string) error {
 	return err
 }
 
-// Upload creates a file object and streams size bytes from r. Callers handle
-// collision policy; on streaming failure WPDelete cleanup is attempted.
+// Upload creates a file object via CreateObjectWithPropertiesAndData and
+// streams exactly size bytes from r through IStream::Write, then calls
+// IStream::Commit. CreateObjectWithPropertiesAndData returns a cookie rather
+// than the final object ID, so Upload lists the parent afterwards to find the
+// created object by name. Callers handle collision policy; on streaming or
+// commit failure WPD Revert and best-effort deletion are attempted.
 func (d *Device) Upload(ctx context.Context, parentObjectID, name string, r io.Reader, size int64) (Object, error) {
 	res, err := runCOM(ctx, func() (any, error) {
 		if d.closed {
@@ -557,6 +611,9 @@ func (d *Device) Upload(ctx context.Context, parentObjectID, name string, r io.R
 	return res.(Object), nil
 }
 
+// Download opens the default resource stream via
+// IPortableDeviceResources::GetStream and copies it to w until EOF, checking
+// context cancellation between reads. It returns bytes written.
 func (d *Device) Download(ctx context.Context, objectID string, w io.Writer) (int64, error) {
 	res, err := runCOM(ctx, func() (any, error) {
 		if d.closed {
@@ -631,16 +688,22 @@ func (d *Device) Download(ctx context.Context, objectID string, w io.Writer) (in
 	return res.(int64), nil
 }
 
-// Enumerate lists connected WPD devices. It uses IPortableDeviceManager and
-// falls back to the WPD device registry key if the enumerator service missed
-// devices present before it started.
+// Enumerate lists connected WPD devices. It combines IPortableDeviceManager::
+// GetDevices with PnP Configuration Manager present-interface enumeration
+// (CM_Get_Device_Interface_List with CM_GET_DEVICE_INTERFACE_LIST_PRESENT) for
+// the WPD device interface class, deduplicating by device path. The PnP pass
+// ignores stale registry entries for disconnected devices and finds devices
+// attached before WPDBusEnum started. Manager metadata (friendly name,
+// manufacturer) is used when available; otherwise the friendly name comes from
+// the WPD devices registry key and vendor/product/serial are parsed from the
+// device path.
 func Enumerate(ctx context.Context) ([]DeviceInfo, error) {
 	res, err := runCOM(ctx, func() (any, error) {
 		var out []DeviceInfo
 		seen := make(map[string]bool)
 		managerErr := enumerateManager(&out, seen)
-		regErr := enumerateRegistry(&out, seen)
-		if len(out) == 0 && managerErr != nil && regErr != nil {
+		ifaceErr := enumeratePresentInterfaces(&out, seen)
+		if len(out) == 0 && managerErr != nil && ifaceErr != nil {
 			return nil, managerErr
 		}
 		sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].ID) < strings.ToLower(out[j].ID) })
@@ -731,45 +794,57 @@ func managerString(mgr uintptr, method int, idPtr uintptr) string {
 	return syscall.UTF16ToString(buf[:n])
 }
 
-func enumerateRegistry(out *[]DeviceInfo, seen map[string]bool) error {
-	sub, err := syscall.UTF16PtrFromString(`SOFTWARE\Microsoft\Windows Portable Devices\Devices`)
-	if err != nil {
-		return err
+// enumeratePresentInterfaces asks PnP Configuration Manager for present WPD
+// device interfaces. This filters out stale registry entries for disconnected
+// devices and works even when WPDBusEnum did not register the device.
+func enumeratePresentInterfaces(out *[]DeviceInfo, seen map[string]bool) error {
+	var size uint32
+	r, _, _ := procCMGetInterfaceSize.Call(
+		uintptr(unsafe.Pointer(&size)),
+		uintptr(unsafe.Pointer(&wpdDeviceInterfaceGUIDVal)),
+		0, 0) // CM_GET_DEVICE_INTERFACE_LIST_PRESENT
+	runtime.KeepAlive(&size)
+	runtime.KeepAlive(&wpdDeviceInterfaceGUIDVal)
+	if uint32(r) != 0 || size == 0 {
+		return fmt.Errorf("wpd: CM_Get_Device_Interface_List_Size failed (0x%x)", uint32(r))
 	}
-	var root syscall.Handle
-	if err := syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, sub, 0, syscall.KEY_READ|syscall.KEY_WOW64_64KEY, &root); err != nil {
-		return nil // key missing is not fatal
+	buf := make([]uint16, size+2)
+	r, _, _ = procCMGetInterfaceList.Call(
+		uintptr(unsafe.Pointer(&wpdDeviceInterfaceGUIDVal)),
+		0,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)), 0)
+	runtime.KeepAlive(&wpdDeviceInterfaceGUIDVal)
+	runtime.KeepAlive(buf)
+	if uint32(r) != 0 {
+		return fmt.Errorf("wpd: CM_Get_Device_Interface_List failed (0x%x)", uint32(r))
 	}
-	defer syscall.RegCloseKey(root)
-	for i := uint32(0); ; i++ {
-		var nameBuf [256]uint16
-		n := uint32(len(nameBuf))
-		err := syscall.RegEnumKeyEx(root, i, &nameBuf[0], &n, nil, nil, nil, nil)
-		if err != nil {
-			break // ERROR_NO_MORE_ITEMS or enumeration failure
+	// Multi-string: NUL-separated interface paths ending with an empty string.
+	for i := 0; i < len(buf); {
+		if buf[i] == 0 {
+			break
 		}
-		keyName := syscall.UTF16ToString(nameBuf[:n])
-		upper := strings.ToUpper(keyName)
-		if !strings.HasPrefix(upper, "USB#VID_") || strings.Contains(upper, "USBSTOR") {
+		j := i
+		for j < len(buf) && buf[j] != 0 {
+			j++
+		}
+		path := syscall.UTF16ToString(buf[i:j])
+		i = j + 1
+		if path == "" {
 			continue
 		}
-		var friendly string
-		var kh syscall.Handle
-		if kp, err := syscall.UTF16PtrFromString(keyName); err == nil {
-			if err := syscall.RegOpenKeyEx(root, kp, 0, syscall.KEY_READ, &kh); err == nil {
-				friendly = regQueryString(kh, "FriendlyName")
-				syscall.RegCloseKey(kh)
-			}
-		}
-		id := `\\?\` + strings.ToLower(keyName) + `#` + wpdDeviceInterfaceGUID
-		key := strings.ToLower(id)
+		key := strings.ToLower(path)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		vendor, product, serial := parsePnPID(keyName)
+		vendor, product, serial := parsePnPID(path)
+		friendly := ""
+		if k := registryKeyForInterface(path); k != "" {
+			friendly = registryFriendlyName(k)
+		}
 		*out = append(*out, DeviceInfo{
-			ID:        id,
+			ID:        path,
 			VendorID:  vendor,
 			ProductID: product,
 			Product:   friendly,
@@ -777,6 +852,36 @@ func enumerateRegistry(out *[]DeviceInfo, seen map[string]bool) error {
 		})
 	}
 	return nil
+}
+
+func registryKeyForInterface(path string) string {
+	s := strings.TrimPrefix(path, `\?\`)
+	if i := strings.Index(s, "#{"); i >= 0 {
+		return s[:i]
+	}
+	return ""
+}
+
+func registryFriendlyName(keyName string) string {
+	base, err := syscall.UTF16PtrFromString(`SOFTWARE\Microsoft\Windows Portable Devices\Devices`)
+	if err != nil {
+		return ""
+	}
+	var root syscall.Handle
+	if err := syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, base, 0, syscall.KEY_READ|syscall.KEY_WOW64_64KEY, &root); err != nil {
+		return ""
+	}
+	defer syscall.RegCloseKey(root)
+	kp, err := syscall.UTF16PtrFromString(keyName)
+	if err != nil {
+		return ""
+	}
+	var kh syscall.Handle
+	if err := syscall.RegOpenKeyEx(root, kp, 0, syscall.KEY_READ, &kh); err != nil {
+		return ""
+	}
+	defer syscall.RegCloseKey(kh)
+	return regQueryString(kh, "FriendlyName")
 }
 
 func regQueryString(key syscall.Handle, name string) string {

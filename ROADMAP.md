@@ -85,11 +85,15 @@
   `CreateObjectWithPropertiesAndData` + `IStream::Write/Commit` with lookup of
   the created object ID; failed-upload cleanup with `Revert`/delete
 - [x] HRESULT → typed sentinel mapping and unit tests (`backend/wpd`)
-- [x] Hardware acceptance on Windows 11 Pro x64 + ONYX BOOX SDM636-MTP
-  (2026-12-15): devices, storages, ls, mkdir, put/get/rm, Cyrillic names,
-  overwrite, failed-upload cleanup, 4 MiB SHA-256 match, CLI cycles
+- [x] PnP present-interface enumeration (`CM_Get_Device_Interface_List`) to
+  ignore stale registry entries and find devices attached before WPDBusEnum
+- [x] Hardware acceptance on Windows 11 Pro x64 + ONYX BOOX SDM636-MTP and
+  HONOR VER-N49 Android (2026-12-15): devices, storages, ls, mkdir, put/get/rm,
+  Cyrillic names (uses `WPD_OBJECT_ORIGINAL_FILE_NAME` for filenames),
+  overwrite, failed-upload cleanup, 4 MiB and 32 MiB SHA-256 round-trips, CLI
+  cycles
 - [x] `GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardware -v .` passes on
-  Windows hardware
+  Windows hardware (Boox + Android phone)
 
 ## M4 — Hardening and polish (in progress)
 
@@ -113,6 +117,6 @@
 - [ ] Modification time parsing/timezone edge cases
 - [ ] Progress callback (optional)
 - [ ] Example program (compile-checked `Example` / `cmd` example)
-- [ ] Hardware verification of multi-storage, files >4 MiB, device-UI visibility
+- [ ] Hardware verification of multi-storage, files >32 MiB, device-UI visibility
 - [x] Release tag `v0.2.0` (Linux backend)
 - [x] Release tag `v0.3.0` (Windows WPD backend)
