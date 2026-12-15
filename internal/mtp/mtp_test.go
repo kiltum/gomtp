@@ -571,12 +571,34 @@ func TestMalformedDatasetErrors(t *testing.T) {
 }
 
 func TestParseMTPTime(t *testing.T) {
-	got := parseMTPTime("20241215T123456.0Z")
-	if got.IsZero() || got.Format("2006-01-02T15:04:05") != "2024-12-15T12:34:56" {
-		t.Fatalf("parseMTPTime = %v", got)
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"20241215T123456", "2024-12-15T12:34:56Z"},
+		{"20241215T123456.0Z", "2024-12-15T12:34:56Z"},
+		{"20241215T123456.500Z", "2024-12-15T12:34:56.5Z"},
+		{"20241215T153456+0300", "2024-12-15T12:34:56Z"},
+		{"20241215T123456-05:30", "2024-12-15T18:04:56Z"},
+		{" 2024-01-02T03:04:05 ", ""}, // wrong separator/format
+		{"20241215T123456.123456789+00:00", "2024-12-15T12:34:56.123456789Z"},
 	}
-	if !parseMTPTime("").IsZero() || !parseMTPTime("bogus").IsZero() {
-		t.Fatal("expected zero time for invalid input")
+	for _, c := range cases {
+		got := parseMTPTime(c.in)
+		if c.want == "" {
+			if !got.IsZero() {
+				t.Errorf("parseMTPTime(%q) = %v, want zero", c.in, got)
+			}
+			continue
+		}
+		if got.IsZero() || got.Format(time.RFC3339Nano) != c.want {
+			t.Errorf("parseMTPTime(%q) = %v, want %s", c.in, got, c.want)
+		}
+	}
+	for _, bad := range []string{"", "bogus", "20241215T123456.", "20241215T123456.abc", "20241215T123456+25:00", "20241215T123456+99", "20241215T123456+03000"} {
+		if got := parseMTPTime(bad); !got.IsZero() {
+			t.Errorf("parseMTPTime(%q) = %v, want zero", bad, got)
+		}
 	}
 }
 

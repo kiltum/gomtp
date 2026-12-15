@@ -47,7 +47,6 @@ const (
 
 	uuidUserClient = "2D9786C6-9EF3-11D4-AD51-000A27052861"
 	uuidPlugIn     = "C244E858-109C-11D4-91D4-0050E4C6426F"
-	uuidIface650   = "08151A89-8081-4087-8F9E-0AFEDFDB5D9F"
 )
 
 // IOKit return codes (see <IOKit/IOReturn.h> and <IOKit/usb/USB.h>).

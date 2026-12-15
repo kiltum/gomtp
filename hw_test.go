@@ -20,6 +20,7 @@ func removeTreeBestEffort(ctx context.Context, d *Device, storageID, handle uint
 		for _, c := range children {
 			if c.IsDir {
 				removeTreeBestEffort(ctx, d, storageID, c.Handle)
+				continue
 			}
 			_ = d.Delete(ctx, c.Handle)
 		}

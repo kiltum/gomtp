@@ -247,7 +247,7 @@ func (d *wpdDriver) List(ctx context.Context, storageID, parentHandle uint32) ([
 	return out, nil
 }
 
-func (d *wpdDriver) findChildLocked(ctx context.Context, storageID, parentHandle uint32, parentObj, name string) (*wpd.Object, error) {
+func (d *wpdDriver) findChildLocked(ctx context.Context, parentObj, name string) (*wpd.Object, error) {
 	items, err := d.dev.List(ctx, parentObj)
 	if err != nil {
 		return nil, err
@@ -308,7 +308,7 @@ func (d *wpdDriver) Upload(ctx context.Context, storageID, parentHandle uint32, 
 		}
 		r = io.MultiReader(bytes.NewReader(prefetch), r)
 	}
-	existing, err := d.findChildLocked(ctx, storageID, parentHandle, parentObj, name)
+	existing, err := d.findChildLocked(ctx, parentObj, name)
 	if err != nil {
 		return Object{}, err
 	}

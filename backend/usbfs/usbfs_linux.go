@@ -58,7 +58,6 @@ const (
 	iocNone  = 0
 	iocWrite = 1
 	iocRead  = 2
-	iocWRO   = 3
 )
 
 func ioc(dir, typ, nr, size uintptr) uintptr {
@@ -66,7 +65,6 @@ func ioc(dir, typ, nr, size uintptr) uintptr {
 }
 
 var (
-	ioctlBulk             = ioc(iocWRO, 'U', 2, unsafe.Sizeof(usbdevfsBulkTransfer{}))
 	ioctlSubmitURB        = ioc(iocRead, 'U', 10, unsafe.Sizeof(usbdevfsURB{}))
 	ioctlDiscardURB       = ioc(iocNone, 'U', 11, 0)
 	ioctlReapURB          = ioc(iocWrite, 'U', 12, unsafe.Sizeof(uintptr(0)))
@@ -74,16 +72,6 @@ var (
 	ioctlReleaseInterface = ioc(iocRead, 'U', 16, 4)
 	ioctlClearHalt        = ioc(iocRead, 'U', 21, 4)
 )
-
-// usbdevfsBulkTransfer matches struct usbdevfs_bulktransfer (unused in async
-// path but kept for size/ioctl verification).
-type usbdevfsBulkTransfer struct {
-	ep      uint32
-	length  uint32
-	timeout uint32
-	_       uint32
-	data    unsafe.Pointer
-}
 
 // usbdevfsURB matches struct usbdevfs_urb on 64-bit Linux (56 bytes header).
 type usbdevfsURB struct {

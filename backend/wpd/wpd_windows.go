@@ -544,11 +544,29 @@ func (d *Device) Upload(ctx context.Context, parentObjectID, name string, r io.R
 		objID := utf16PtrToString(outIDPtr)
 		coTaskMemFree(outIDPtr)
 
-		fail := func(cause error) (any, error) {
+		cleanup := func() {
 			comCall(stream, streamRevert)
 			release(stream)
-			// Best-effort removal of the uncommitted object.
-			_ = d.deleteObjectLocked(objID)
+			// The value returned by CreateObjectWithPropertiesAndData is a
+			// cookie, not necessarily the final object ID. Try it first, then
+			// fall back to finding the partial object by name in the parent.
+			if err := d.deleteObjectLocked(objID); err == nil || errors.Is(err, mtp.ErrNotFound) {
+				return
+			}
+			ctxCleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			children, err := d.listObjectsLocked(ctxCleanup, parentObjectID)
+			if err != nil {
+				return
+			}
+			for _, ch := range children {
+				if ch.Name == name {
+					_ = d.deleteObjectLocked(ch.ObjectID)
+				}
+			}
+		}
+		fail := func(cause error) (any, error) {
+			cleanup()
 			return nil, cause
 		}
 
@@ -585,9 +603,7 @@ func (d *Device) Upload(ctx context.Context, parentObjectID, name string, r io.R
 		hr = comCall(stream, streamCommit, 0)
 		runtime.KeepAlive(stream)
 		if err := hresultErr("IStream::Commit", hr); err != nil {
-			comCall(stream, streamRevert)
-			release(stream)
-			_ = d.deleteObjectLocked(objID)
+			cleanup()
 			return nil, err
 		}
 		release(stream)
@@ -602,7 +618,6 @@ func (d *Device) Upload(ctx context.Context, parentObjectID, name string, r io.R
 				return Object{ObjectID: children[i].ObjectID, Name: children[i].Name, Size: size, Modified: children[i].Modified}, nil
 			}
 		}
-		_ = objID
 		return nil, fmt.Errorf("wpd: uploaded object %q not found in parent", name)
 	})
 	if err != nil {
@@ -855,7 +870,7 @@ func enumeratePresentInterfaces(out *[]DeviceInfo, seen map[string]bool) error {
 }
 
 func registryKeyForInterface(path string) string {
-	s := strings.TrimPrefix(path, `\?\`)
+	s := strings.TrimPrefix(path, `\\?\`)
 	if i := strings.Index(s, "#{"); i >= 0 {
 		return s[:i]
 	}

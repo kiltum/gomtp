@@ -188,22 +188,79 @@ func formatMTPTime(t time.Time) string {
 	return t.UTC().Format("20060102T150405")
 }
 
+// parseMTPTime parses PTP/MTP timestamp strings of the form
+// "YYYYMMDDThhmmss" with an optional fractional part (".sss") and optional
+// timezone suffix ("Z" or "+hhmm"/"+hh:mm"/"-hhmm"/"-hh:mm"). Timestamps without
+// a timezone are interpreted as UTC. The result is always normalized to UTC;
+// malformed input returns the zero time.
 func parseMTPTime(s string) time.Time {
 	s = strings.TrimSpace(s)
-	if s == "" {
-		return time.Time{}
-	}
-	if i := strings.IndexByte(s, '.'); i >= 0 {
-		s = s[:i]
-	}
 	if len(s) < 15 {
 		return time.Time{}
 	}
-	t, err := time.Parse("20060102T150405", s[:15])
+	base, err := time.Parse("20060102T150405", s[:15])
 	if err != nil {
 		return time.Time{}
 	}
-	return t
+	rest := s[15:]
+	nano := 0
+	if strings.HasPrefix(rest, ".") {
+		rest = rest[1:]
+		digits := 0
+		frac := 0
+		for digits < len(rest) && rest[digits] >= '0' && rest[digits] <= '9' {
+			if digits < 9 {
+				frac = frac*10 + int(rest[digits]-'0')
+			}
+			digits++
+		}
+		if digits == 0 {
+			return time.Time{}
+		}
+		for i := digits; i < 9; i++ {
+			frac *= 10
+		}
+		nano = frac
+		rest = rest[digits:]
+	}
+	offset := 0
+	switch {
+	case rest == "" || rest == "Z" || rest == "z":
+	case len(rest) == 5 || len(rest) == 6:
+		sign := 1
+		if rest[0] == '-' {
+			sign = -1
+		} else if rest[0] != '+' {
+			return time.Time{}
+		}
+		tz := rest[1:]
+		if len(tz) == 5 && tz[2] == ':' {
+			tz = tz[:2] + tz[3:]
+		}
+		if len(tz) != 4 {
+			return time.Time{}
+		}
+		hh, okH := parseTwoDigits(tz[:2])
+		mm, okM := parseTwoDigits(tz[2:])
+		if !okH || !okM || hh > 23 || mm > 59 {
+			return time.Time{}
+		}
+		offset = sign * (hh*3600 + mm*60)
+	default:
+		return time.Time{}
+	}
+	loc := time.UTC
+	if offset != 0 {
+		loc = time.FixedZone("", offset)
+	}
+	return time.Date(base.Year(), base.Month(), base.Day(), base.Hour(), base.Minute(), base.Second(), nano, loc).UTC()
+}
+
+func parseTwoDigits(s string) (int, bool) {
+	if len(s) != 2 || s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9' {
+		return 0, false
+	}
+	return int(s[0]-'0')*10 + int(s[1]-'0'), true
 }
 
 func (d *decoder) done() error { return d.err }

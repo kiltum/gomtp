@@ -57,3 +57,13 @@ func TestHRESULTErrorMapping(t *testing.T) {
 		t.Errorf("E_FAIL mapping = %v", err)
 	}
 }
+
+func TestRegistryKeyForInterface(t *testing.T) {
+	path := `\\?\USB#VID_18D1&PID_4EE1#11EBDA6B#{6ac27878-a6fa-4155-ba85-f98f491d4f33}`
+	if got := registryKeyForInterface(path); got != "USB#VID_18D1&PID_4EE1#11EBDA6B" {
+		t.Fatalf("registryKeyForInterface = %q", got)
+	}
+	if got := registryKeyForInterface("no-guid"); got != "" {
+		t.Fatalf("registryKeyForInterface(no-guid) = %q", got)
+	}
+}

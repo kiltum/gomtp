@@ -34,7 +34,8 @@
         `ErrDirNotEmpty`
   - [x] Cyrillic filename round-trip (folder and file names)
   - [ ] Multiple storages (internal + SD card): device had only internal storage
-  - [x] Large file: 4 MiB (multi-chunk streaming); tens of MB not yet tried
+  - [x] Large file: 4 MiB (macOS/Linux) and 32 MiB (Windows WPD) multi-chunk
+        streaming round-trips
   - [x] `GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardware -v .`
         (smoke + full lifecycle, repeated runs)
   - [x] Android phone (HONOR VER-N49, vendor 339b, product 107d, Android MTP):
@@ -73,8 +74,8 @@
 ## M3 — Windows WPD backend (done, hardware-tested)
 
 - [x] `PortableDeviceManager` enumeration via hand-written COM vtable calls
-  (`syscall`/`unsafe`, no CGO, no go-ole); registry fallback when `WPDBusEnum`
-  missed existing devices
+  (`syscall`/`unsafe`, no CGO, no go-ole); PnP present-interface fallback
+  (`CM_Get_Device_Interface_List`) when `WPDBusEnum` missed existing devices
 - [x] `IPortableDevice` / `IPortableDeviceContent` / `IPortableDeviceProperties`
   / `IPortableDeviceResources` / `IStream` for listing, mkdir, upload,
   download, delete; COM calls on one locked OS thread (MTA)
@@ -112,11 +113,18 @@
 - [x] Root parent `0xFFFFFFFF` normalized to public `0` in List results
 - [x] CLI defaults to first storage when `--storage` is omitted; `put --overwrite`
 - [x] Release tag `v0.1.0`
-- [ ] GetPartialObject64 / 64-bit object sizes (>4 GiB)
+- [x] Modification time parsing: optional fractional seconds and Z/±hhmm/±hh:mm
+  timezone suffixes, normalized to UTC, with unit tests
+- [x] Example program / compile-checked godoc examples (`example_test.go`) and
+  comprehensive package docs (`doc.go`, README)
+- [ ] GetPartialObject64 / 64-bit object sizes (>4 GiB) for USB backends
+  (Windows WPD verified with a 4,500,000,000-byte upload/download, SHA-256 match)
 - [ ] Event pipe handling / unplug detection while idle
-- [ ] Modification time parsing/timezone edge cases
 - [ ] Progress callback (optional)
-- [ ] Example program (compile-checked `Example` / `cmd` example)
+- [ ] Fallback handle discovery when `SendObjectInfo` returns fewer than 3 params
+- [ ] Faster directory listing via `GetObjectPropList` / bulk properties (currently one `GetObjectInfo` per child on USB MTP)
+- [ ] Extension-based object format mapping on upload (currently `ObjectFormatUndefined` on USB MTP)
 - [ ] Hardware verification of multi-storage, files >32 MiB, device-UI visibility
 - [x] Release tag `v0.2.0` (Linux backend)
 - [x] Release tag `v0.3.0` (Windows WPD backend)
+- [x] Release tag `v0.3.1` (Android WPD fixes, PnP enumeration, docs)

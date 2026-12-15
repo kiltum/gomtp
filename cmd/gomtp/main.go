@@ -60,6 +60,8 @@ func hint(err error) string {
 		return "hint: the device storage is full."
 	case errors.Is(err, gomtp.ErrAlreadyExists):
 		return "hint: an object with that name already exists (use --overwrite or gomtp.WithOverwrite() to replace a file)."
+	case errors.Is(err, gomtp.ErrDirNotEmpty):
+		return "hint: the directory is not empty; delete its children first."
 	}
 	return ""
 }

@@ -3,7 +3,6 @@ package gomtp_test
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 
 	"github.com/kiltum/gomtp"
@@ -91,9 +90,8 @@ func Example() {
 	//    err = dev.DownloadPath(ctx, obj.Handle, "./downloaded.fb2")
 	//    found, err := dev.ResolvePath(ctx, storageID, "Books/book.fb2")
 
-	// 8. Download an object to any io.Writer, or to a local path atomically.
-	var w io.Writer = os.Stdout
-	_ = w
+	// 8. Download an object to a local path atomically (or use Download with
+	// any io.Writer).
 	if err := dev.DownloadPath(ctx, obj.Handle, "./downloaded.fb2"); err != nil {
 		fmt.Println("download:", err)
 		return
