@@ -1,0 +1,167 @@
+# gomtp
+
+A small, pure-Go MTP library and CLI for transferring files to MTP devices
+(Android phones, ONYX BOOX e-readers, etc.) without libmtp, libusb, adb,
+OpenMTP or Android File Transfer.
+
+The public API is OS-independent. The MTP/PTP state machine lives in
+`internal/mtp` and talks to a small bulk-transport interface; platform
+backends provide device discovery and USB bulk I/O. No CGO is used.
+
+## Status
+
+| Platform | Backend | State |
+|---|---|---|
+| macOS | IOKit + CoreFoundation via `purego` (no CGO) | Implemented and unit-tested; end-to-end acceptance on an ONYX BOOX pending hardware run |
+| Linux | usbfs ioctls (pure Go) | Planned (M2) |
+| Windows | WPD COM | Planned (M3) |
+
+See [ROADMAP.md](ROADMAP.md) for details.
+
+## Example: send a file to a Boox
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/kiltum/gomtp"
+)
+
+func main() {
+	ctx := context.Background()
+
+	devs, err := gomtp.Enumerate(ctx)
+	if err != nil || len(devs) == 0 {
+		log.Fatalf("no MTP device: %v", err)
+	}
+
+	dev, err := gomtp.Open(ctx, devs[0])
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer dev.Close()
+
+	storages, err := dev.Storages(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(storages) == 0 {
+		log.Fatal("device has no storages")
+	}
+
+	// Creates "Books" if it does not exist yet.
+	dir, err := dev.EnsureDir(ctx, storages[0].ID, "Books")
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	f, err := os.Open("book.fb2")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	obj, err := dev.Upload(ctx, storages[0].ID, dir.Handle, "book.fb2", f, st.Size())
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("uploaded %q as handle %d\n", obj.Name, obj.Handle)
+}
+```
+
+`UploadPath` combines directory creation and upload:
+
+```go
+obj, err := dev.UploadPath(ctx, storages[0].ID, "Books/book.fb2", "./book.fb2")
+```
+
+## API overview
+
+```go
+type DeviceInfo struct { ID string; VendorID, ProductID uint16; Manufacturer, Product, Serial string }
+type Storage    struct { ID uint32; Name string; MaxBytes, FreeBytes uint64 }
+type Object     struct { Handle, Parent, StorageID uint32; Name string; IsDir bool; Size int64; Modified time.Time }
+
+func Enumerate(ctx context.Context) ([]DeviceInfo, error)
+func Open(ctx context.Context, info DeviceInfo) (*Device, error)
+
+func (d *Device) Close() error
+func (d *Device) Storages(ctx context.Context) ([]Storage, error)
+func (d *Device) List(ctx context.Context, storageID, parentHandle uint32) ([]Object, error)
+func (d *Device) Mkdir(ctx context.Context, storageID, parentHandle uint32, name string) (Object, error)
+func (d *Device) Upload(ctx context.Context, storageID, parentHandle uint32, name string, r io.Reader, size int64) (Object, error)
+func (d *Device) Download(ctx context.Context, objectHandle uint32, w io.Writer) (int64, error)
+func (d *Device) Delete(ctx context.Context, objectHandle uint32) error
+
+func (d *Device) ResolvePath(ctx context.Context, storageID uint32, path string) (Object, error)
+func (d *Device) EnsureDir(ctx context.Context, storageID uint32, path string) (Object, error)
+func (d *Device) UploadPath(ctx context.Context, storageID uint32, remotePath, localPath string) (Object, error)
+func (d *Device) DownloadPath(ctx context.Context, objectHandle uint32, localPath string) error
+```
+
+Errors are sentinel values usable with `errors.Is`:
+`ErrNotFound`, `ErrTimeout`, `ErrPermission`, `ErrDeviceBusy`, `ErrUnsupported`,
+`ErrDisconnected`, `ErrDirNotEmpty`, `ErrInvalidArgument`.
+
+Notes:
+- `Upload` requires the size up front (MTP `SendObjectInfo` needs it). Unknown
+  sizes and files over 4 GiB are not supported yet (`ErrUnsupported`).
+- `Delete` refuses to delete a non-empty directory (`ErrDirNotEmpty`).
+- `DownloadPath` writes through a temporary file and renames on success.
+- Only one MTP session per device is allowed by the protocol. Close other MTP
+  clients (Finder/OpenMTP/`gvfs-mtp`) before opening the device.
+
+## CLI
+
+```bash
+go install github.com/kiltum/gomtp/cmd/gomtp@latest
+
+gomtp devices
+gomtp storages [--device 0]
+gomtp ls --storage 0 --parent 0
+gomtp mkdir --storage 0 --parent 0 --name Books
+gomtp put --storage 0 --parent <BooksHandle> ./book.fb2
+gomtp get --handle <objectHandle> ./out.fb2
+gomtp rm --handle <objectHandle>
+```
+
+The CLI prints hints for busy devices, permission errors, timeouts and
+disconnects. On the Boox, set USB mode to **File Transfer** and unlock the
+screen.
+
+## Testing
+
+```bash
+# Unit tests with a fake transport (no hardware needed)
+go test ./...
+
+# Cross-compile checks
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
+
+# Read-only smoke test against attached hardware
+GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardwareSmoke -v .
+```
+
+### macOS notes
+
+- The macOS backend uses IOKit's `IOUSBInterfaceInterface` user client via
+  `purego.RegisterFunc`/`purego.SyscallN`. No Xcode/CGO is needed at build or
+  run time (only the system frameworks).
+- If another application (Finder, Image Capture, OpenMTP, etc.) has claimed the
+  MTP interface, opening fails with `ErrDeviceBusy` explaining the conflict.
+- Hardware acceptance run on real ONYX BOOX is still to be recorded in
+  ROADMAP.md. Nothing in this README claims it has been tested on a Boox yet.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

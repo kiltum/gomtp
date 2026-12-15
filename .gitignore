@@ -1,0 +1,4 @@
+/gomtp
+/*.test
+*.out
+.DS_Store
