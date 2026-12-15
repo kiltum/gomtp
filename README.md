@@ -1,5 +1,7 @@
 # gomtp
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/kiltum/gomtp.svg)](https://pkg.go.dev/github.com/kiltum/gomtp)
+
 A small, pure-Go MTP library and CLI for transferring files to MTP devices
 (Android phones, ONYX BOOX e-readers, etc.) without libmtp, libusb, adb,
 OpenMTP or Android File Transfer.
@@ -13,7 +15,7 @@ backends provide device discovery and USB bulk I/O. No CGO is used.
 | Platform | Backend | State |
 |---|---|---|
 | macOS | IOKit + CoreFoundation via `purego` (no CGO) | Implemented; hardware-tested on ONYX BOOX (SDM636-MTP) and HONOR VER-N49 (Android), macOS arm64 |
-| Linux | usbfs ioctls (pure Go) | Planned (M2) |
+| Linux | sysfs + usbfs ioctls, async URBs (pure Go, no CGO) | Implemented; hardware-tested on ONYX BOOX (SDM636-MTP), Arch Linux x86_64 |
 | Windows | WPD COM | Planned (M3) |
 
 See [ROADMAP.md](ROADMAP.md) for details.
@@ -189,6 +191,28 @@ GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardwareSmoke -v .
 - Not yet verified on hardware: multi-storage devices (SD card), files larger
   than 4 MiB, device-UI visibility of uploaded files, and Windows WPD (no
   Windows hardware available; backend is still planned).
+
+### Linux notes
+
+- No CGO, libusb or libmtp is required: the backend scans
+  `/sys/bus/usb/devices`, claims the interface via `/dev/bus/usb/...` usbfs
+  ioctls, and runs asynchronous bulk URBs with context cancellation via
+  `USBDEVFS_DISCARDURB`. It matches standard `6/1/1-2` interfaces and
+  vendor-specific interfaces whose interface string contains `"MTP"` (as used
+  by the Boox and some Android phones).
+- Non-root access needs a udev rule (or the logind `uaccess` ACL on an active
+  desktop seat). See [`contrib/99-gomtp.rules`](contrib/99-gomtp.rules); adjust
+  `idVendor`/`idProduct` from `lsusb`, install it in
+  `/etc/udev/rules.d/99-gomtp.rules`, then reload with
+  `sudo udevadm control --reload-rules && sudo udevadm trigger`. Add your user
+  to the rule's group (e.g. `plugdev`) for headless/SSH use and reconnect.
+- If another process (typically `gvfsd-mtp`/`gvfs-mtp`, libmtp, OpenMTP) has
+  claimed the interface, opening fails with `ErrDeviceBusy`; without device
+  permission it fails with `ErrPermission` and a udev hint.
+- Hardware acceptance on Arch Linux with ONYX BOOX is recorded in ROADMAP.md
+  (2026-12-15): enumeration, stores/list, Cyrillic names, mkdir/put/get/rm,
+  overwrite, failed-upload cleanup, 4 MiB SHA-256 round-trip, and
+  `GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardware -v .`.
 
 ## License
 

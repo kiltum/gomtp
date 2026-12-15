@@ -53,14 +53,22 @@
   - [x] macOS sync IOKit pipe calls need OS-thread pinning with the
         cancellation watcher to avoid spurious `kIOReturnAborted`
 
-## M2 — Linux usbfs backend (planned)
+## M2 — Linux usbfs backend (done, hardware-tested)
 
-- [ ] Live USB device scan (`/sys/bus/usb/devices` or usbfs scan)
-- [ ] Claim interface via `/dev/bus/usb/...` `USBDEVFS_CLAIMINTERFACE`,
-  bulk URBs with `golang.org/x/sys/unix`, detach `usb-storage` if needed
-- [ ] Clear errors/hints for permission denied and `gvfs-mtp` claiming the device
-- [ ] Document udev rule (non-root access)
-- [ ] Same CLI acceptance on hardware
+- [x] Live USB device scan via `/sys/bus/usb/devices` (standard class 6/1/1-2
+  and vendor-specific `"MTP"` interface string quirk)
+- [x] Claim interface via `/dev/bus/usb/...` `USBDEVFS_CLAIMINTERFACE`;
+  asynchronous bulk URBs with `USBDEVFS_SUBMITURB`/`REAPURB`, context
+  cancellation/timeouts via `USBDEVFS_DISCARDURB`, stall `CLEAR_HALT`, stale
+  IN-pipe drain on open
+- [x] Pure Go standard library ioctls (no CGO, no `x/sys` dependency)
+- [x] Clear errors/hints: `EACCES/EPERM → ErrPermission` (udev rule),
+  `EBUSY → ErrDeviceBusy` (gvfs-mtp/libmtp/OpenMTP conflict) — verified on host
+- [x] `contrib/99-gomtp.rules` udev rule and README Linux notes
+- [x] Hardware acceptance on Arch Linux x86_64 + ONYX BOOX SDM636-MTP
+  (2026-12-15): devices, storages, ls, mkdir, put/get/rm, Cyrillic names,
+  overwrite, failed-upload cleanup, 4 MiB SHA-256 match, busy/permission hints
+- [x] `GOMTP_HW_TEST=1 go test -tags gomtp_hw -run TestHardware -v .` passes on hardware
 
 ## M3 — Windows WPD backend (planned)
 
@@ -95,3 +103,4 @@
 - [ ] Progress callback (optional)
 - [ ] Example program (compile-checked `Example` / `cmd` example)
 - [ ] Hardware verification of multi-storage, files >4 MiB, device-UI visibility
+- [x] Release tag `v0.2.0` (Linux backend)

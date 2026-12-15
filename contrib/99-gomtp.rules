@@ -1,0 +1,11 @@
+# udev rule for gomtp (Linux). Install to /etc/udev/rules.d/99-gomtp.rules,
+# then run:
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+#
+# Adjust idVendor/idProduct to the device you use (check with `lsusb`; the
+# ONYX BOOX / tested Android MTP devices use 18d1:4ee1).
+#
+# TAG+="uaccess" grants access to the active local logind seat. For headless or
+# SSH-only use, append MODE="0660", GROUP="<your group>" to the rule below
+# (create the group / add your user to it, then reconnect your session).
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="18d1", ATTR{idProduct}=="4ee1", TAG+="uaccess"
